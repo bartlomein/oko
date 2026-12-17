@@ -303,53 +303,12 @@ pub(super) fn packet_result(
     // The memory lock is held only to mark repeats and, below, to record
     // what was sent; fitting, rendering and the metrics write run without it.
     let completion_source = helpers.as_ref().map(|h| (h.corpus, h.navigation));
-    let mut stubbed = 0;
-    {
-        let mut memory = lock_memory(memory);
-        diagnostics::event("context.memory_before", || memory.diagnostic_snapshot());
-        memory.expire();
-        if !explicit {
-            for result in &mut packet.results {
-                if result.excerpt.lines() >= SEEN_MIN_LINES
-                    && memory.recent(memory.excerpts.get(&Memory::key(&result.excerpt)))
-                {
-                    result.seen = true;
-                    stubbed += 1;
-                }
-            }
-            // A pick dropped while the packet was built may be shown after
-            // all: a repeat is then a stub, as above.
-            if refill != Refill::Off {
-                stubbed += packet.mark_dropped_seen(|excerpt| {
-                    excerpt.lines() >= SEEN_MIN_LINES
-                        && memory.recent(memory.excerpts.get(&Memory::key(excerpt)))
-                });
-            }
-        }
-        diagnostics::event("context.stubbed", || {
-            json!({"stubbed": stubbed,
-            "explicit": explicit, "memory": memory.diagnostic_snapshot(),
-            "packet": packet.diagnostic_snapshot()})
-        });
-    }
+    let stubbed = mark_repeats(memory, &mut packet, explicit, refill);
     let mut notes = notes.to_owned();
     let mut packet_budget = serde_json::to_vec(&packet)?.len().min(limit);
     let mut iteration = 0;
     loop {
-        let mut text = notes.clone();
-        if packet.results.is_empty() && !direct_answer {
-            text.push_str(
-                "No relevant code found. Rephrase the question, or use grep for exact identifiers.\n",
-            );
-        } else {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&packet.render_text());
-        }
-        text.push_str(&other_candidates(&packet, candidates));
-        let result = CallToolResult::success(vec![ContentBlock::text(text)]);
-        let size = serde_json::to_vec(&result)?.len();
+        let (result, size) = rendered(&notes, &packet, candidates, direct_answer)?;
         diagnostics::event("context.fit_iteration", || {
             json!({"iteration": iteration,
             "packetBudgetBytes": packet_budget, "responseBytes": size,
@@ -357,213 +316,47 @@ pub(super) fn packet_result(
         });
         iteration += 1;
         if size <= limit {
-            if let Some(helpers) = helpers.take() {
-                let selected = packet.add_possible_rust_helpers(helpers.corpus, &helpers.accepted);
-                diagnostics::event("context.helpers_selected", || {
-                    json!({"selected": selected, "limitBytes": limit,
-                        "packet": packet.diagnostic_snapshot()})
-                });
-                if !selected.is_empty() {
-                    metadata["lupaHelpers"] = json!({
-                        "selectedCount": selected.len(), "selected": selected,
-                    });
-                    // Refit to the same limit before growth spends spare room.
-                    // The original first match remains primary evidence.
-                    packet_budget = serde_json::to_vec(&packet)?.len().min(limit);
-                    continue;
-                }
+            if let Some(helpers) = helpers.take()
+                && let Some(budget) = add_rust_helpers(&mut packet, &mut metadata, helpers, limit)?
+            {
+                packet_budget = budget;
+                continue;
             }
-            // Picks the fit dropped come back after the room is grown into;
-            // with refilling off none of this runs.
-            let refilled = |packet: &mut oko::context::ContextPacket,
-                            metadata: &mut Value,
-                            answer: (CallToolResult, usize)|
-             -> Result<(CallToolResult, usize)> {
-                metadata["refill"] = json!(true);
-                metadata["droppedPicks"] = json!(packet.dropped_picks().len());
-                diagnostics::event(
-                    "context.refill_before",
-                    || json!({"packet": packet.diagnostic_snapshot()}),
-                );
-                let back = put_back_dropped(packet, &notes, candidates, direct_answer, limit)?;
-                metadata["refilledPieces"] = json!(back.as_ref().map_or(0, |back| back.pieces));
-                metadata["relatedDropped"] = json!(back.as_ref().map_or(0, |back| back.related));
-                diagnostics::event("context.refill_after", || {
-                    json!({
-                    "pieces": back.as_ref().map_or(0, |back| back.pieces),
-                    "relatedDropped": back.as_ref().map_or(0, |back| back.related),
-                    "packet": packet.diagnostic_snapshot()})
-                });
-                Ok(back.map_or(answer, |back| (back.result, back.size)))
+            let fit = FitInputs {
+                notes: &notes,
+                candidates,
+                direct_answer,
+                limit,
+                completion_source,
             };
             // The excerpts as fitted: a later search that finds one again
             // gets its stub although this answer showed it inside a grown one.
             let mut fitted = Vec::new();
-            let (mut result, mut size) = (result, size);
-            if grow && let Some((corpus, navigation)) = completion_source {
-                let mut completed = Vec::new();
-                let mut budget_rejected = Vec::new();
-                for index in 0..packet.results.len() {
-                    let mut proposal = packet.clone();
-                    let Some(added) =
-                        proposal.complete_selected_function(index, corpus, navigation)
-                    else {
-                        continue;
-                    };
-                    let (proposed, proposed_size) =
-                        rendered(&notes, &proposal, candidates, direct_answer)?;
-                    let span = &proposal.results[index].excerpt;
-                    let record = json!({"path":span.path,"startLine":span.start_line,
-                        "endLine":span.end_line,"addedLines":added,"responseBytes":proposed_size});
-                    if proposed_size <= limit {
-                        completed.push(record);
-                        // Remember the original fitted interval too, just as
-                        // ordinary growth does, so a later match can be stubbed.
-                        fitted.push(Memory::key(&packet.results[index].excerpt));
-                        packet = proposal;
-                        result = proposed;
-                        size = proposed_size;
-                    } else {
-                        budget_rejected.push(record);
-                    }
-                }
-                diagnostics::event("context.lupa_function_completion", || {
-                    json!({
-                    "completed":completed,"budgetRejected":budget_rejected,"limitBytes":limit})
-                });
-                metadata["lupaFunctionCompletion"] =
-                    json!({"completed":completed,"budgetRejected":budget_rejected});
+            let mut answer = (result, size);
+            if grow {
+                answer = complete_functions(&fit, &mut packet, &mut metadata, &mut fitted, answer)?;
+                answer = grow_answer(&fit, &mut packet, &mut metadata, &mut fitted, answer)?;
             }
-            let (result, size) = if grow {
-                let sent = packet.results.iter().filter(|r| !r.seen);
-                fitted.extend(sent.map(|r| Memory::key(&r.excerpt)));
-                diagnostics::event("context.grow_before", || packet.diagnostic_snapshot());
-                let grown =
-                    grow_into_spare_room(&mut packet, &notes, candidates, direct_answer, limit)?;
-                metadata["grownLines"] = json!(grown.as_ref().map_or(0, |grown| grown.2));
-                diagnostics::event("context.grow_after", || {
-                    json!({
-                    "grownLines": grown.as_ref().map_or(0, |grown| grown.2),
-                    "packet": packet.diagnostic_snapshot()})
-                });
-                grown.map_or((result, size), |(result, size, _)| (result, size))
-            } else {
-                (result, size)
-            };
-            let (result, size) = if refill == Refill::AfterGrowing {
-                refilled(&mut packet, &mut metadata, (result, size))?
-            } else {
-                (result, size)
-            };
-            let (result, size) = if metadata["lupaCompactLookupText"] == true
-                && !packet.results.is_empty()
-            {
-                let (mut compact, mut compact_size, mut removed) =
-                    compact_lookup_result(&metadata, &packet, &notes, candidates)?;
-                let mut source_changed = false;
-                let mut values_added = false;
-                if let Some((corpus, navigation)) = completion_source {
-                    let mut proposal = packet.clone();
-                    let question = metadata["question"].as_str().unwrap_or("");
-                    let changes = proposal.trim_lookup_callers(question, corpus, navigation);
-                    if !changes.is_empty() {
-                        let (proposed, proposed_size, proposed_removed) =
-                            compact_lookup_result(&metadata, &proposal, &notes, candidates)?;
-                        let accepted = proposed_size < compact_size && proposed_size <= size;
-                        metadata["lupaDefinitionSupport"] = json!({"policy":"python-complete-support-v1",
-                            "applied":accepted,"beforeBodyBytes":compact_size,"proposedBodyBytes":proposed_size,
-                            "changes":changes});
-                        if accepted {
-                            packet = proposal;
-                            compact = proposed;
-                            compact_size = proposed_size;
-                            removed = proposed_removed;
-                            source_changed = true;
-                            // Never mark an old wide excerpt as seen if its caller
-                            // was removed from the source actually delivered.
-                            retain_shown_fitted(&mut fitted, &packet);
-                        }
-                    }
-                }
-                if let Some((corpus, _)) = completion_source {
-                    let mut proposal = packet.clone();
-                    let question = metadata["question"].as_str().unwrap_or("");
-                    let changes = proposal.trim_lookup_comments(question, corpus);
-                    if !changes.is_empty() {
-                        let (proposed, proposed_size, proposed_removed) =
-                            compact_lookup_result(&metadata, &proposal, &notes, candidates)?;
-                        let accepted = proposed_size < compact_size && proposed_size <= size;
-                        metadata["lupaCommentPacking"] = json!({"policy":"syntax-comment-blocks-v1",
-                            "applied":accepted,"beforeBodyBytes":compact_size,"proposedBodyBytes":proposed_size,
-                            "changes":changes,"executableLinesRemoved":0});
-                        if accepted {
-                            packet = proposal;
-                            compact = proposed;
-                            compact_size = proposed_size;
-                            removed = proposed_removed;
-                            source_changed = true;
-                            retain_shown_fitted(&mut fitted, &packet);
-                        }
-                    }
-                }
-                if let Some((corpus, navigation)) = completion_source {
-                    let mut proposal = packet.clone();
-                    let question = metadata["question"].as_str().unwrap_or("");
-                    let additions = proposal.restore_lookup_values(question, corpus, navigation);
-                    if !additions.is_empty() {
-                        let (proposed, proposed_size, proposed_removed) =
-                            compact_lookup_result(&metadata, &proposal, &notes, candidates)?;
-                        let accepted = proposed_size <= limit;
-                        metadata["lupaValueDependencies"] = json!({"policy":"small-same-file-go-values-v1",
-                            "applied":accepted,"beforeBodyBytes":compact_size,"proposedBodyBytes":proposed_size,
-                            "limitBytes":limit,"additions":additions,"codeEvicted":false});
-                        if accepted {
-                            packet = proposal;
-                            compact = proposed;
-                            compact_size = proposed_size;
-                            removed = proposed_removed;
-                            source_changed = true;
-                            values_added = true;
-                        }
-                    }
-                }
-                let applied = compact_size <= size || values_added && compact_size <= limit;
-                metadata["lupaTextPacking"] = json!({"policy":"lookup-text-v1", "applied":applied,
-                    "beforeBodyBytes":size, "afterBodyBytes":if applied {compact_size} else {size},
-                    "removedCandidateLocations":if applied {removed} else {vec![]},
-                    "headerBytes":COMPACT_LOOKUP_HEADER.len(), "sourceChanged":source_changed});
-                if applied {
-                    (compact, compact_size)
-                } else {
-                    (result, size)
-                }
-            } else {
-                (result, size)
-            };
+            if refill == Refill::AfterGrowing {
+                answer = refill_answer(&fit, &mut packet, &mut metadata, answer)?;
+            }
+            if metadata["lupaCompactLookupText"] == true && !packet.results.is_empty() {
+                answer =
+                    compact_lookup_answer(&fit, &mut packet, &mut metadata, &mut fitted, answer)?;
+            }
+            let (result, size) = answer;
             metadata["timings"]["contextMs"] = json!(context_started.elapsed().as_millis() as u64);
             metadata["timings"]["totalWallNs"] = json!(started.elapsed().as_nanos() as u64);
             metadata["timings"]["totalMs"] = json!(started.elapsed().as_millis() as u64);
             metadata["responseBytes"] = json!(size);
             metadata["responseLimitBytes"] = json!(limit);
-            {
-                let mut memory = lock_memory(memory);
-                diagnostics::event("context.memory_before_commit", || {
-                    memory.diagnostic_snapshot()
-                });
-                metadata["seen"] = json!({"stubbed": stubbed, "sessionBytes": memory.bytes});
-                let at = memory.now();
-                for result in packet.results.iter().filter(|r| !r.seen) {
-                    memory.excerpts.insert(Memory::key(&result.excerpt), at);
-                }
-                for key in fitted {
-                    memory.excerpts.insert(key, at);
-                }
-                memory.commit(pending, at);
-                memory.bytes += size;
-                memory.calls += 1;
-                memory.last = Some(Instant::now());
-                diagnostics::event("context.memory_committed", || memory.diagnostic_snapshot());
-            }
+            let sent = Sent {
+                fitted,
+                pending,
+                stubbed,
+                size,
+            };
+            record_sent(memory, &mut metadata, &packet, sent);
             diagnostics::event("context.final", || {
                 json!({"metadata": metadata,
                 "notes": notes, "packet": packet.diagnostic_snapshot(),
@@ -597,6 +390,318 @@ pub(super) fn packet_result(
             "packetBudgetBytes": packet_budget, "packet": packet.diagnostic_snapshot()})
         });
     }
+}
+
+/// An answer and its size as JSON.
+type Answer = (CallToolResult, usize);
+
+/// What the steps of `packet_result` that run on a fitting answer all read
+/// and none of them changes.
+struct FitInputs<'a> {
+    notes: &'a str,
+    candidates: &'a [crate::CandidateScore],
+    direct_answer: bool,
+    limit: usize,
+    /// Where whole functions and lookup support are read from, when supplied.
+    completion_source: Option<(&'a [search::Chunk], &'a oko::navigation::NavigationIndex)>,
+}
+
+/// What one sent answer adds to the session memory.
+struct Sent {
+    /// Excerpts as first fitted, before they were completed or grown.
+    fitted: Vec<(String, usize, usize, u64)>,
+    pending: Vec<String>,
+    stubbed: usize,
+    size: usize,
+}
+
+/// Marks excerpts the session was sent recently as stubs, under the memory
+/// lock, and returns how many. Nothing is marked for an explicit request.
+fn mark_repeats(
+    memory: &Mutex<Memory>,
+    packet: &mut oko::context::ContextPacket,
+    explicit: bool,
+    refill: Refill,
+) -> usize {
+    let mut stubbed = 0;
+    let mut memory = lock_memory(memory);
+    diagnostics::event("context.memory_before", || memory.diagnostic_snapshot());
+    memory.expire();
+    if !explicit {
+        for result in &mut packet.results {
+            if result.excerpt.lines() >= SEEN_MIN_LINES
+                && memory.recent(memory.excerpts.get(&Memory::key(&result.excerpt)))
+            {
+                result.seen = true;
+                stubbed += 1;
+            }
+        }
+        // A pick dropped while the packet was built may be shown after
+        // all: a repeat is then a stub, as above.
+        if refill != Refill::Off {
+            stubbed += packet.mark_dropped_seen(|excerpt| {
+                excerpt.lines() >= SEEN_MIN_LINES
+                    && memory.recent(memory.excerpts.get(&Memory::key(excerpt)))
+            });
+        }
+    }
+    diagnostics::event("context.stubbed", || {
+        json!({"stubbed": stubbed,
+        "explicit": explicit, "memory": memory.diagnostic_snapshot(),
+        "packet": packet.diagnostic_snapshot()})
+    });
+    stubbed
+}
+
+/// Adds possible Rust helpers from the prefetched pool to a packet that fits.
+/// When any were added, returns the packet budget to fit again from.
+fn add_rust_helpers(
+    packet: &mut oko::context::ContextPacket,
+    metadata: &mut Value,
+    helpers: PrefetchHelpers<'_>,
+    limit: usize,
+) -> Result<Option<usize>> {
+    let selected = packet.add_possible_rust_helpers(helpers.corpus, &helpers.accepted);
+    diagnostics::event("context.helpers_selected", || {
+        json!({"selected": selected, "limitBytes": limit,
+            "packet": packet.diagnostic_snapshot()})
+    });
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    metadata["lupaHelpers"] = json!({
+        "selectedCount": selected.len(), "selected": selected,
+    });
+    // Refit to the same limit before growth spends spare room.
+    // The original first match remains primary evidence.
+    Ok(Some(serde_json::to_vec(&packet)?.len().min(limit)))
+}
+
+/// Widens each shown excerpt to its whole function where the answer still
+/// fits, and notes the original spans in `fitted`. Needs a completion source.
+fn complete_functions(
+    fit: &FitInputs<'_>,
+    packet: &mut oko::context::ContextPacket,
+    metadata: &mut Value,
+    fitted: &mut Vec<(String, usize, usize, u64)>,
+    answer: Answer,
+) -> Result<Answer> {
+    let Some((corpus, navigation)) = fit.completion_source else {
+        return Ok(answer);
+    };
+    let (mut result, mut size) = answer;
+    let mut completed = Vec::new();
+    let mut budget_rejected = Vec::new();
+    for index in 0..packet.results.len() {
+        let mut proposal = packet.clone();
+        let Some(added) = proposal.complete_selected_function(index, corpus, navigation) else {
+            continue;
+        };
+        let (proposed, proposed_size) =
+            rendered(fit.notes, &proposal, fit.candidates, fit.direct_answer)?;
+        let span = &proposal.results[index].excerpt;
+        let record = json!({"path":span.path,"startLine":span.start_line,
+                        "endLine":span.end_line,"addedLines":added,"responseBytes":proposed_size});
+        if proposed_size <= fit.limit {
+            completed.push(record);
+            // Remember the original fitted interval too, just as
+            // ordinary growth does, so a later match can be stubbed.
+            fitted.push(Memory::key(&packet.results[index].excerpt));
+            *packet = proposal;
+            result = proposed;
+            size = proposed_size;
+        } else {
+            budget_rejected.push(record);
+        }
+    }
+    diagnostics::event("context.lupa_function_completion", || {
+        json!({
+                    "completed":completed,"budgetRejected":budget_rejected,"limitBytes":fit.limit})
+    });
+    metadata["lupaFunctionCompletion"] =
+        json!({"completed":completed,"budgetRejected":budget_rejected});
+    Ok((result, size))
+}
+
+/// Notes the shown excerpts in `fitted`, then grows them into the room left
+/// under the limit. Returns the grown answer, or `answer` when nothing grew.
+fn grow_answer(
+    fit: &FitInputs<'_>,
+    packet: &mut oko::context::ContextPacket,
+    metadata: &mut Value,
+    fitted: &mut Vec<(String, usize, usize, u64)>,
+    answer: Answer,
+) -> Result<Answer> {
+    let (result, size) = answer;
+    let sent = packet.results.iter().filter(|r| !r.seen);
+    fitted.extend(sent.map(|r| Memory::key(&r.excerpt)));
+    diagnostics::event("context.grow_before", || packet.diagnostic_snapshot());
+    let grown = grow_into_spare_room(
+        packet,
+        fit.notes,
+        fit.candidates,
+        fit.direct_answer,
+        fit.limit,
+    )?;
+    metadata["grownLines"] = json!(grown.as_ref().map_or(0, |grown| grown.2));
+    diagnostics::event("context.grow_after", || {
+        json!({
+                    "grownLines": grown.as_ref().map_or(0, |grown| grown.2),
+                    "packet": packet.diagnostic_snapshot()})
+    });
+    Ok(grown.map_or((result, size), |(result, size, _)| (result, size)))
+}
+
+/// Puts back the picks the fit dropped and records the counts. Returns the
+/// refilled answer, or `answer` when nothing came back.
+fn refill_answer(
+    fit: &FitInputs<'_>,
+    packet: &mut oko::context::ContextPacket,
+    metadata: &mut Value,
+    answer: Answer,
+) -> Result<Answer> {
+    // Picks the fit dropped come back after the room is grown into;
+    // with refilling off none of this runs.
+    metadata["refill"] = json!(true);
+    metadata["droppedPicks"] = json!(packet.dropped_picks().len());
+    diagnostics::event(
+        "context.refill_before",
+        || json!({"packet": packet.diagnostic_snapshot()}),
+    );
+    let back = put_back_dropped(
+        packet,
+        fit.notes,
+        fit.candidates,
+        fit.direct_answer,
+        fit.limit,
+    )?;
+    metadata["refilledPieces"] = json!(back.as_ref().map_or(0, |back| back.pieces));
+    metadata["relatedDropped"] = json!(back.as_ref().map_or(0, |back| back.related));
+    diagnostics::event("context.refill_after", || {
+        json!({
+                    "pieces": back.as_ref().map_or(0, |back| back.pieces),
+                    "relatedDropped": back.as_ref().map_or(0, |back| back.related),
+                    "packet": packet.diagnostic_snapshot()})
+    });
+    Ok(back.map_or(answer, |back| (back.result, back.size)))
+}
+
+/// Renders a lookup answer in its compact text form, trying to trim callers
+/// and comments and to restore small values. Returns it when it is applied.
+fn compact_lookup_answer(
+    fit: &FitInputs<'_>,
+    packet: &mut oko::context::ContextPacket,
+    metadata: &mut Value,
+    fitted: &mut Vec<(String, usize, usize, u64)>,
+    answer: Answer,
+) -> Result<Answer> {
+    let (result, size) = answer;
+    let (mut compact, mut compact_size, mut removed) =
+        compact_lookup_result(metadata, packet, fit.notes, fit.candidates)?;
+    let mut source_changed = false;
+    let mut values_added = false;
+    if let Some((corpus, navigation)) = fit.completion_source {
+        let mut proposal = packet.clone();
+        let question = metadata["question"].as_str().unwrap_or("");
+        let changes = proposal.trim_lookup_callers(question, corpus, navigation);
+        if !changes.is_empty() {
+            let (proposed, proposed_size, proposed_removed) =
+                compact_lookup_result(metadata, &proposal, fit.notes, fit.candidates)?;
+            let accepted = proposed_size < compact_size && proposed_size <= size;
+            metadata["lupaDefinitionSupport"] = json!({"policy":"python-complete-support-v1",
+                            "applied":accepted,"beforeBodyBytes":compact_size,"proposedBodyBytes":proposed_size,
+                            "changes":changes});
+            if accepted {
+                *packet = proposal;
+                compact = proposed;
+                compact_size = proposed_size;
+                removed = proposed_removed;
+                source_changed = true;
+                // Never mark an old wide excerpt as seen if its caller
+                // was removed from the source actually delivered.
+                retain_shown_fitted(fitted, packet);
+            }
+        }
+    }
+    if let Some((corpus, _)) = fit.completion_source {
+        let mut proposal = packet.clone();
+        let question = metadata["question"].as_str().unwrap_or("");
+        let changes = proposal.trim_lookup_comments(question, corpus);
+        if !changes.is_empty() {
+            let (proposed, proposed_size, proposed_removed) =
+                compact_lookup_result(metadata, &proposal, fit.notes, fit.candidates)?;
+            let accepted = proposed_size < compact_size && proposed_size <= size;
+            metadata["lupaCommentPacking"] = json!({"policy":"syntax-comment-blocks-v1",
+                            "applied":accepted,"beforeBodyBytes":compact_size,"proposedBodyBytes":proposed_size,
+                            "changes":changes,"executableLinesRemoved":0});
+            if accepted {
+                *packet = proposal;
+                compact = proposed;
+                compact_size = proposed_size;
+                removed = proposed_removed;
+                source_changed = true;
+                retain_shown_fitted(fitted, packet);
+            }
+        }
+    }
+    if let Some((corpus, navigation)) = fit.completion_source {
+        let mut proposal = packet.clone();
+        let question = metadata["question"].as_str().unwrap_or("");
+        let additions = proposal.restore_lookup_values(question, corpus, navigation);
+        if !additions.is_empty() {
+            let (proposed, proposed_size, proposed_removed) =
+                compact_lookup_result(metadata, &proposal, fit.notes, fit.candidates)?;
+            let accepted = proposed_size <= fit.limit;
+            metadata["lupaValueDependencies"] = json!({"policy":"small-same-file-go-values-v1",
+                            "applied":accepted,"beforeBodyBytes":compact_size,"proposedBodyBytes":proposed_size,
+                            "limitBytes":fit.limit,"additions":additions,"codeEvicted":false});
+            if accepted {
+                *packet = proposal;
+                compact = proposed;
+                compact_size = proposed_size;
+                removed = proposed_removed;
+                source_changed = true;
+                values_added = true;
+            }
+        }
+    }
+    let applied = compact_size <= size || values_added && compact_size <= fit.limit;
+    metadata["lupaTextPacking"] = json!({"policy":"lookup-text-v1", "applied":applied,
+                    "beforeBodyBytes":size, "afterBodyBytes":if applied {compact_size} else {size},
+                    "removedCandidateLocations":if applied {removed} else {vec![]},
+                    "headerBytes":COMPACT_LOOKUP_HEADER.len(), "sourceChanged":source_changed});
+    if applied {
+        Ok((compact, compact_size))
+    } else {
+        Ok((result, size))
+    }
+}
+
+/// Records the answer about to be sent in the session memory, under the
+/// memory lock, and writes the session totals into `metadata["seen"]`.
+fn record_sent(
+    memory: &Mutex<Memory>,
+    metadata: &mut Value,
+    packet: &oko::context::ContextPacket,
+    sent: Sent,
+) {
+    let mut memory = lock_memory(memory);
+    diagnostics::event("context.memory_before_commit", || {
+        memory.diagnostic_snapshot()
+    });
+    metadata["seen"] = json!({"stubbed": sent.stubbed, "sessionBytes": memory.bytes});
+    let at = memory.now();
+    for result in packet.results.iter().filter(|r| !r.seen) {
+        memory.excerpts.insert(Memory::key(&result.excerpt), at);
+    }
+    for key in sent.fitted {
+        memory.excerpts.insert(key, at);
+    }
+    memory.commit(sent.pending, at);
+    memory.bytes += sent.size;
+    memory.calls += 1;
+    memory.last = Some(Instant::now());
+    diagnostics::event("context.memory_committed", || memory.diagnostic_snapshot());
 }
 
 /// The answer `packet_result` sends for `packet`, and its size as JSON.
