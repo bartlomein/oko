@@ -644,29 +644,8 @@ impl OkoServer {
         started: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Prefetched> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        prompt.trim().hash(&mut hasher);
-        let hash = hasher.finish();
-        {
-            let mut memory = lock_memory(&self.memory);
-            diagnostics::event("prefetch.memory_before", || memory.diagnostic_snapshot());
-            memory.expire();
-            if !session.is_empty() && memory.session.as_deref() != Some(session) {
-                if memory.session.is_some() {
-                    *memory = Memory::default();
-                }
-                memory.session = Some(session.to_owned());
-            }
-            if memory.last_prefetch == Some(hash) {
-                diagnostics::event("prefetch.duplicate", || {
-                    json!({"promptHash": hash,
-                    "memory": memory.diagnostic_snapshot()})
-                });
-                return Ok(Prefetched::Nothing("repeat"));
-            }
-            memory.last_prefetch = Some(hash);
-            diagnostics::event("prefetch.memory_after", || memory.diagnostic_snapshot());
+        if self.prefetch_is_repeat(session, prompt) {
+            return Ok(Prefetched::Nothing("repeat"));
         }
         let read = match read_prefetch_prompt(
             prompt,
@@ -685,6 +664,140 @@ impl OkoServer {
             }
         };
         let flight = Flight::begin(&self.in_flight, &self.started);
+        let (workspace, cache_wait_ms) = self.prefetch_workspace()?;
+        let snapshot = workspace.snapshot;
+        let corpus = snapshot.chunks();
+        let gate = self.prefetch_gate(prompt, &read, &snapshot, &workspace.timings, cache_wait_ms);
+        if !(gate.read_accepts || gate.open_gate.is_some()) {
+            return Ok(Prefetched::Nothing("not code"));
+        }
+        if cancelled() {
+            return Ok(Prefetched::Nothing("cancelled"));
+        }
+        let input = prefetch_search_input(&read.question);
+        let question = read.question.as_str();
+        let questions = prefetch_questions(question);
+        let scans = oko::usages::Scans::new(corpus);
+        let ask = Ask {
+            input: &input,
+            question,
+            questions: &questions,
+            symbols: &[],
+            scope: "the workspace",
+            directory: &self.root,
+            snapshot: &snapshot,
+            scans: &scans,
+            key,
+            flight: &flight,
+            cancelled,
+            lean: true,
+            names: Some(&gate.names),
+        };
+        let mut found = self.prefetch_search(&ask)?;
+        let judged = self.prefetch_judge(&mut found, gate.open_gate);
+        let answers = !found.winners.is_empty()
+            || !gate.named_pins.is_empty()
+            || (found.direct.is_some() && gate.strong);
+        if !answers {
+            if gate.strong
+                && judged
+                && let Some(pointer) =
+                    prefetch_pointer(&mut found, client, session, question, started)
+            {
+                return Ok(Prefetched::Context(pointer));
+            }
+            return Ok(Prefetched::Rejected(found.retrieval.take()));
+        }
+        if cancelled() {
+            return Ok(Prefetched::Nothing("cancelled"));
+        }
+        let context_started = Instant::now();
+        let notes = self.notes(&ask, &mut found, &workspace.timings, None);
+        let mut metadata = json!({"question": prefix(question, 512), "directory": self.root,
+            "ranking": if judged {"jev"} else {"lexical"},
+            "prefetch": {"decision": "inject", "client": client, "session": session, "strong": gate.strong},
+            "retrieval": found.retrieval, "floor": found.floor, "focused": found.focused,
+            "timings": {"cacheWaitMs": cache_wait_ms, "scanMs": workspace.timings.scan_ms,
+                "shortlistMs": found.shortlist_ms, "cache": workspace.timings}});
+        let (mut packet, max_results) = prefetch_first_packet(&ask, &mut found);
+        self.prefetch_lookup_selection(
+            &ask,
+            &mut found,
+            &mut packet,
+            &mut metadata,
+            judged,
+            max_results,
+        );
+        mark_prefetch_parts(&found, &mut packet);
+        self.prefetch_selective_support(&ask, &found, &mut packet, &mut metadata, judged);
+        let PrefetchPolicy {
+            explicit,
+            read_hint,
+            limit,
+            grow,
+            refill,
+        } = prefetch_policy(client, session, judged, &found, &flight);
+        let helpers =
+            self.prefetch_helper_pool(&found, corpus, snapshot.navigation(), judged, limit);
+        let compact_lookup = metadata["lupaSelectiveInclusion"]["policy"]
+            == "bounded-lookup-support-v1"
+            && client != "cursor";
+        if compact_lookup {
+            metadata["lupaCompactLookupText"] = json!(true);
+        }
+        let result = packet_result(
+            metadata,
+            packet,
+            &notes,
+            &found.candidates,
+            found.direct.is_some(),
+            // JSON bytes are never fewer than the text's characters.
+            limit,
+            started,
+            context_started,
+            &self.memory,
+            explicit,
+            found.pending,
+            grow,
+            // Keyword order holds no pick to put back.
+            refill,
+            helpers,
+        )?;
+        let context = prefetch_wrap(client, read_hint, compact_lookup, &result)?;
+        Ok(Prefetched::Context(context))
+    }
+
+    /// Notes this prompt in the session memory, starting a fresh memory for a
+    /// new session. True when the same prompt was the last one prefetched.
+    fn prefetch_is_repeat(&self, session: &str, prompt: &str) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        prompt.trim().hash(&mut hasher);
+        let hash = hasher.finish();
+        let mut memory = lock_memory(&self.memory);
+        diagnostics::event("prefetch.memory_before", || memory.diagnostic_snapshot());
+        memory.expire();
+        if !session.is_empty() && memory.session.as_deref() != Some(session) {
+            if memory.session.is_some() {
+                *memory = Memory::default();
+            }
+            memory.session = Some(session.to_owned());
+        }
+        if memory.last_prefetch == Some(hash) {
+            diagnostics::event("prefetch.duplicate", || {
+                json!({"promptHash": hash,
+                    "memory": memory.diagnostic_snapshot()})
+            });
+            return true;
+        }
+        memory.last_prefetch = Some(hash);
+        diagnostics::event("prefetch.memory_after", || memory.diagnostic_snapshot());
+        false
+    }
+
+    /// Loads the workspace from the search cache, holding the cache lock only
+    /// for the load. Also returns how long the lock was waited for.
+    fn prefetch_workspace(&self) -> Result<(oko::search_cache::CachedWorkspace, u64)> {
         let wait_started = Instant::now();
         let mut cache = self.cache.lock().map_err(|_| {
             anyhow::anyhow!("Search cache worker failed. Restart the server and retry.")
@@ -692,7 +805,19 @@ impl OkoServer {
         let cache_wait_ms = wait_started.elapsed().as_millis() as u64;
         let workspace = cache.load(&self.root)?;
         drop(cache);
-        let snapshot = workspace.snapshot;
+        Ok((workspace, cache_wait_ms))
+    }
+
+    /// Decides from the prompt and the index whether a prefetch searches at
+    /// all: which names and paths the index knows, and the open-gate bar.
+    fn prefetch_gate(
+        &self,
+        prompt: &str,
+        read: &oko::prefetch::Prompt,
+        snapshot: &oko::search_cache::WorkspaceSnapshot,
+        timings: &oko::search_cache::CacheTimings,
+        cache_wait_ms: u64,
+    ) -> PrefetchGate {
         let corpus = snapshot.chunks();
         // Names and paths the index knows make a prompt strong; a code
         // question in words is judged by Jev alone. A name counts as written
@@ -724,7 +849,7 @@ impl OkoServer {
             "namedPins": named_pins, "namesFile": names_file, "strong": strong,
             "codeShaped": read.code_shaped, "localOnly": self.offline,
             "accepted": strong || read.code_shaped && !self.offline,
-            "cache": workspace.timings, "cacheWaitMs": cache_wait_ms})
+            "cache": timings, "cacheWaitMs": cache_wait_ms})
         });
         // With Lupa, a prompt the reader calls "not code" is still searched. Its answer is sent
         // only when Lupa's best score clears the open gate, further down.
@@ -734,58 +859,23 @@ impl OkoServer {
         } else {
             lupa_open_gate(self.offline)
         };
-        if !(read_accepts || open_gate.is_some()) {
-            return Ok(Prefetched::Nothing("not code"));
+        PrefetchGate {
+            names,
+            named_pins,
+            strong,
+            read_accepts,
+            open_gate,
         }
-        if cancelled() {
-            return Ok(Prefetched::Nothing("cancelled"));
-        }
-        let input = SearchInput {
-            question: Some(read.question.clone()),
-            symbols: None,
-            mode: None,
-            questions: None,
-            directory: None,
-            intent: Intent::default(),
-            deep: false,
-            max_steps: None,
-            prefetch: None,
-        };
-        let question = read.question.as_str();
-        // A prompt that asks for several things is judged part by part as
-        // well as whole: against the whole prompt, one part's code scores
-        // below code that matches more of its words. The whole leads, since
-        // its shortlist finds what the parts alone miss.
-        let parts = oko::split::parts(question);
-        let questions: Vec<String> = if parts.is_empty() {
-            Vec::new()
+    }
+
+    /// Runs the prefetch search: one question, or the whole prompt and its
+    /// parts as a batch with the parts' tags taken out of the notes.
+    fn prefetch_search(&self, ask: &Ask<'_>) -> Result<Found> {
+        let (input, question, questions) = (ask.input, ask.question, ask.questions);
+        let found = if questions.is_empty() {
+            self.single(ask, Route::of(input, &[], &[], question))?
         } else {
-            std::iter::once(question.to_owned()).chain(parts).collect()
-        };
-        diagnostics::event(
-            "prefetch.questions",
-            || json!({"question": question, "questions": questions}),
-        );
-        let scans = oko::usages::Scans::new(corpus);
-        let ask = Ask {
-            input: &input,
-            question,
-            questions: &questions,
-            symbols: &[],
-            scope: "the workspace",
-            directory: &self.root,
-            snapshot: &snapshot,
-            scans: &scans,
-            key,
-            flight: &flight,
-            cancelled,
-            lean: true,
-            names: Some(&names),
-        };
-        let mut found = if questions.is_empty() {
-            self.single(&ask, Route::of(&input, &[], &[], question))?
-        } else {
-            let mut found = self.batch(&ask)?;
+            let mut found = self.batch(ask)?;
             // The agent never saw the parts, so their tags mean nothing to it.
             found
                 .notes
@@ -801,6 +891,12 @@ impl OkoServer {
             }
             found
         };
+        Ok(found)
+    }
+
+    /// Whether a model judged the ranking. Clears what may not be shown: all
+    /// winners of an unjudged ranking, and an answer under the open-gate bar.
+    fn prefetch_judge(&self, found: &mut Found, open_gate: Option<f64>) -> bool {
         // Keyword order is not a judgement: without Jev's, only the
         // definitions the prompt names are shown.
         let judged = !self.offline && found.lexical_fallback.is_none();
@@ -823,64 +919,22 @@ impl OkoServer {
                 found.runners_up.clear();
             }
         }
-        let answers = !found.winners.is_empty()
-            || !named_pins.is_empty()
-            || (found.direct.is_some() && strong);
-        if !answers {
-            if strong && judged {
-                let near: Vec<String> = found
-                    .runners_up
-                    .iter()
-                    .filter(|(_, score)| *score >= PREFETCH_NEAR)
-                    .take(3)
-                    .map(|(chunk, _)| {
-                        format!("`{}:{}-{}`", chunk.path, chunk.start_line, chunk.end_line)
-                    })
-                    .collect();
-                if !near.is_empty() {
-                    let pointer = oko::prefetch::pointer(&near);
-                    diagnostics::event("prefetch.pointer", || {
-                        json!({"near": near,
-                        "output": pointer, "threshold": PREFETCH_NEAR})
-                    });
-                    record_metrics(&json!({"prefetch": {"decision": "pointer",
-                        "client": client, "session": session,
-                        "injectedChars": pointer.chars().count()},
-                        "question": prefix(question, 512), "retrieval": found.retrieval.take(),
-                        "timings": {"totalMs": started.elapsed().as_millis() as u64}}));
-                    return Ok(Prefetched::Context(pointer));
-                }
-            }
-            return Ok(Prefetched::Rejected(found.retrieval.take()));
-        }
-        if cancelled() {
-            return Ok(Prefetched::Nothing("cancelled"));
-        }
-        let context_started = Instant::now();
-        let notes = self.notes(&ask, &mut found, &workspace.timings, None);
-        let mut metadata = json!({"question": prefix(question, 512), "directory": self.root,
-            "ranking": if judged {"jev"} else {"lexical"},
-            "prefetch": {"decision": "inject", "client": client, "session": session, "strong": strong},
-            "retrieval": found.retrieval, "floor": found.floor, "focused": found.focused,
-            "timings": {"cacheWaitMs": cache_wait_ms, "scanMs": workspace.timings.scan_ms,
-                "shortlistMs": found.shortlist_ms, "cache": workspace.timings}});
-        let (max_results, _) = budget(questions.len(), found.slim_single, found.pins.len());
-        diagnostics::event("context.build_input", || {
-            json!({"found": found.diagnostic_snapshot(),
-            "question": question, "maxResults": max_results, "kind": "prefetch"})
-        });
-        if found.slim_single {
-            found.winners.truncate(1);
-        }
-        let mut packet = oko::context::build_packet_for_questions(
-            corpus,
-            &found.winners,
-            &found.pins,
-            &found.runners_up,
-            question,
-            snapshot.navigation(),
-            max_results,
-        );
+        judged
+    }
+
+    /// Where the first packet merges sources, lets the lookup selection drop
+    /// candidates before the merge and rebuilds the packet when that changes it.
+    fn prefetch_lookup_selection(
+        &self,
+        ask: &Ask<'_>,
+        found: &mut Found,
+        packet: &mut oko::context::ContextPacket,
+        metadata: &mut Value,
+        judged: bool,
+        max_results: usize,
+    ) {
+        let (question, questions, flight) = (ask.question, ask.questions, ask.flight);
+        let (corpus, snapshot) = (ask.corpus(), ask.snapshot);
         // Filter raw chunks before constructing the final packet can widen the
         // primary with an optional caller. The first packet bounds already-shown
         // unknown runner evidence. Preserve split and direct reads.
@@ -935,7 +989,7 @@ impl OkoServer {
             if applied {
                 found.winners = proposed_winners;
                 found.runners_up = proposed_runners;
-                packet = oko::context::build_packet_for_questions(
+                *packet = oko::context::build_packet_for_questions(
                     corpus,
                     &found.winners,
                     &found.pins,
@@ -955,25 +1009,20 @@ impl OkoServer {
                     "proposalDecisions": decisions});
             }
         }
-        if !found.tagged.is_empty() {
-            // Winners come in rounds, so each tag's first is its question's best.
-            let mut best: Vec<&(oko::search::Chunk, String)> = Vec::new();
-            for tagged in &found.tagged {
-                if !best.iter().any(|(_, tag)| *tag == tagged.1) {
-                    best.push(tagged);
-                }
-            }
-            packet.mark_parts(|excerpt| {
-                best.iter()
-                    .filter(|(chunk, _)| {
-                        chunk.path == excerpt.path
-                            && chunk.start_line <= excerpt.end_line
-                            && excerpt.start_line <= chunk.end_line
-                    })
-                    .filter_map(|(_, tag)| tag.strip_prefix('Q')?.parse().ok())
-                    .collect()
-            });
-        }
+    }
+
+    /// Trims the packet's supporting code for an unsplit Lupa answer: the
+    /// edit-support selection first, the lookup one when that decides nothing.
+    fn prefetch_selective_support(
+        &self,
+        ask: &Ask<'_>,
+        found: &Found,
+        packet: &mut oko::context::ContextPacket,
+        metadata: &mut Value,
+        judged: bool,
+    ) {
+        let (question, questions, flight) = (ask.question, ask.questions, ask.flight);
+        let corpus = ask.corpus();
         // Select only successful, unsplit Lupa initial edits or bounded lookups. Direct reads,
         // follow-up tools, lexical fallback and all other providers stay intact.
         if questions.is_empty()
@@ -997,25 +1046,18 @@ impl OkoServer {
                     "policy": policy, "decisions": decisions});
             }
         }
-        let explicit = found.direct.is_some() || flight.overlapping();
-        // Keyword order is no model's answer: it keeps the shared header.
-        let read_hint = judged && prefetch_read_hint();
-        let limit = oko::prefetch::max_context_chars(client)
-            - oko::prefetch::header(client, read_hint).chars().count()
-            - PREFETCH_WRAPPING_CHARS;
-        let grow = prefetch_grow();
-        let refill = if judged {
-            prefetch_refill()
-        } else {
-            Refill::Off
-        };
-        diagnostics::event("context.policy", || {
-            json!({"kind": "prefetch",
-            "client": client, "session": session, "readHint": read_hint,
-            "limitBytes": limit, "maxContextChars": oko::prefetch::max_context_chars(client),
-            "grow": grow, "refill": format!("{refill:?}"), "explicit": explicit,
-            "judged": judged, "overlapping": flight.overlapping()})
-        });
+    }
+
+    /// The scored candidates the Lupa prompt answer may bring back as helper
+    /// code, when that backend judged the ranking.
+    fn prefetch_helper_pool<'a>(
+        &self,
+        found: &Found,
+        corpus: &'a [search::Chunk],
+        navigation: &'a oko::navigation::NavigationIndex,
+        judged: bool,
+        limit: usize,
+    ) -> Option<PrefetchHelpers<'a>> {
         let helpers = lupa_helper_threshold(
             oko::ranking::Backend::from_env().ok().as_ref(),
             judged && found.direct.is_none(),
@@ -1056,53 +1098,7 @@ impl OkoServer {
                 "positiveCandidates": helpers.as_ref().map_or(0, |helpers| helpers.accepted.len()),
                 "receiverResolution": "unresolved", "limitBytes": limit})
         });
-        let compact_lookup = metadata["lupaSelectiveInclusion"]["policy"]
-            == "bounded-lookup-support-v1"
-            && client != "cursor";
-        if compact_lookup {
-            metadata["lupaCompactLookupText"] = json!(true);
-        }
-        let result = packet_result(
-            metadata,
-            packet,
-            &notes,
-            &found.candidates,
-            found.direct.is_some(),
-            // JSON bytes are never fewer than the text's characters.
-            limit,
-            started,
-            context_started,
-            &self.memory,
-            explicit,
-            found.pending,
-            grow,
-            // Keyword order holds no pick to put back.
-            refill,
-            helpers,
-        )?;
-        let answer: String = result
-            .content
-            .iter()
-            .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-            .collect();
-        let context = if compact_lookup {
-            format!(
-                "{COMPACT_LOOKUP_HEADER}\n<oko-answer>\n{}\n</oko-answer>",
-                answer.trim_end()
-            )
-        } else {
-            oko::prefetch::wrap(client, read_hint, &answer)
-        };
-        diagnostics::event("prefetch.wrapped", || {
-            json!({"client": client,
-            "context": context, "characters": context.chars().count(),
-            "maxCharacters": oko::prefetch::max_context_chars(client),
-            "sha256": diagnostics::digest(context.as_bytes())})
-        });
-        if context.chars().count() > oko::prefetch::max_context_chars(client) {
-            bail!("prefetched answer over the hook limit");
-        }
-        Ok(Prefetched::Context(context))
+        helpers
     }
 
     /// `deep`: Jev chooses further searches and reads.
@@ -1828,6 +1824,212 @@ impl OkoServer {
         });
         Ok(many)
     }
+}
+
+/// What the prompt's names and paths say about a prefetch, for the steps after the gate.
+struct PrefetchGate {
+    /// The prompt's names that the index defines, and not too often.
+    names: Vec<String>,
+    named_pins: Vec<oko::floor::Pin>,
+    /// The prompt names code or a file the index knows.
+    strong: bool,
+    /// The prompt reader lets the prompt through without the open gate.
+    read_accepts: bool,
+    /// The bar the best score must clear when only the open gate lets the prompt in.
+    open_gate: Option<f64>,
+}
+
+/// How a prefetched answer is sized and filled, decided once before the fit.
+struct PrefetchPolicy {
+    explicit: bool,
+    read_hint: bool,
+    limit: usize,
+    grow: bool,
+    refill: Refill,
+}
+
+/// The search request a prefetch makes for the prompt's question: nothing but the question.
+fn prefetch_search_input(question: &str) -> SearchInput {
+    SearchInput {
+        question: Some(question.to_owned()),
+        symbols: None,
+        mode: None,
+        questions: None,
+        directory: None,
+        intent: Intent::default(),
+        deep: false,
+        max_steps: None,
+        prefetch: None,
+    }
+}
+
+/// The whole question followed by its parts, or nothing for a prompt that asks one thing.
+fn prefetch_questions(question: &str) -> Vec<String> {
+    // A prompt that asks for several things is judged part by part as
+    // well as whole: against the whole prompt, one part's code scores
+    // below code that matches more of its words. The whole leads, since
+    // its shortlist finds what the parts alone miss.
+    let parts = oko::split::parts(question);
+    let questions: Vec<String> = if parts.is_empty() {
+        Vec::new()
+    } else {
+        std::iter::once(question.to_owned()).chain(parts).collect()
+    };
+    diagnostics::event(
+        "prefetch.questions",
+        || json!({"question": question, "questions": questions}),
+    );
+    questions
+}
+
+/// For a prompt whose named code the ranker rejected: a pointer to the near
+/// candidates, recorded in the metrics, or nothing when none is near enough.
+fn prefetch_pointer(
+    found: &mut Found,
+    client: &str,
+    session: &str,
+    question: &str,
+    started: Instant,
+) -> Option<String> {
+    let near: Vec<String> = found
+        .runners_up
+        .iter()
+        .filter(|(_, score)| *score >= PREFETCH_NEAR)
+        .take(3)
+        .map(|(chunk, _)| format!("`{}:{}-{}`", chunk.path, chunk.start_line, chunk.end_line))
+        .collect();
+    if !near.is_empty() {
+        let pointer = oko::prefetch::pointer(&near);
+        diagnostics::event("prefetch.pointer", || {
+            json!({"near": near,
+                        "output": pointer, "threshold": PREFETCH_NEAR})
+        });
+        record_metrics(&json!({"prefetch": {"decision": "pointer",
+                        "client": client, "session": session,
+                        "injectedChars": pointer.chars().count()},
+                        "question": prefix(question, 512), "retrieval": found.retrieval.take(),
+                        "timings": {"totalMs": started.elapsed().as_millis() as u64}}));
+        return Some(pointer);
+    }
+    None
+}
+
+/// Builds the first packet from what the search found, and returns it with
+/// the result count used so that a later rebuild uses the same one.
+fn prefetch_first_packet(ask: &Ask<'_>, found: &mut Found) -> (oko::context::ContextPacket, usize) {
+    let (question, questions, snapshot) = (ask.question, ask.questions, ask.snapshot);
+    let corpus = ask.corpus();
+    let (max_results, _) = budget(questions.len(), found.slim_single, found.pins.len());
+    diagnostics::event("context.build_input", || {
+        json!({"found": found.diagnostic_snapshot(),
+            "question": question, "maxResults": max_results, "kind": "prefetch"})
+    });
+    if found.slim_single {
+        found.winners.truncate(1);
+    }
+    let packet = oko::context::build_packet_for_questions(
+        corpus,
+        &found.winners,
+        &found.pins,
+        &found.runners_up,
+        question,
+        snapshot.navigation(),
+        max_results,
+    );
+    (packet, max_results)
+}
+
+/// Marks each excerpt of a split prompt with the parts whose best code it holds.
+fn mark_prefetch_parts(found: &Found, packet: &mut oko::context::ContextPacket) {
+    if !found.tagged.is_empty() {
+        // Winners come in rounds, so each tag's first is its question's best.
+        let mut best: Vec<&(oko::search::Chunk, String)> = Vec::new();
+        for tagged in &found.tagged {
+            if !best.iter().any(|(_, tag)| *tag == tagged.1) {
+                best.push(tagged);
+            }
+        }
+        packet.mark_parts(|excerpt| {
+            best.iter()
+                .filter(|(chunk, _)| {
+                    chunk.path == excerpt.path
+                        && chunk.start_line <= excerpt.end_line
+                        && excerpt.start_line <= chunk.end_line
+                })
+                .filter_map(|(_, tag)| tag.strip_prefix('Q')?.parse().ok())
+                .collect()
+        });
+    }
+}
+
+/// Settles how the answer is fitted: whether it may be stubbed, its size
+/// limit under the client's header, and whether it grows and refills.
+fn prefetch_policy(
+    client: &str,
+    session: &str,
+    judged: bool,
+    found: &Found,
+    flight: &Flight,
+) -> PrefetchPolicy {
+    let explicit = found.direct.is_some() || flight.overlapping();
+    // Keyword order is no model's answer: it keeps the shared header.
+    let read_hint = judged && prefetch_read_hint();
+    let limit = oko::prefetch::max_context_chars(client)
+        - oko::prefetch::header(client, read_hint).chars().count()
+        - PREFETCH_WRAPPING_CHARS;
+    let grow = prefetch_grow();
+    let refill = if judged {
+        prefetch_refill()
+    } else {
+        Refill::Off
+    };
+    diagnostics::event("context.policy", || {
+        json!({"kind": "prefetch",
+            "client": client, "session": session, "readHint": read_hint,
+            "limitBytes": limit, "maxContextChars": oko::prefetch::max_context_chars(client),
+            "grow": grow, "refill": format!("{refill:?}"), "explicit": explicit,
+            "judged": judged, "overlapping": flight.overlapping()})
+    });
+    PrefetchPolicy {
+        explicit,
+        read_hint,
+        limit,
+        grow,
+        refill,
+    }
+}
+
+/// Wraps the fitted answer's text as the context the hook adds to the
+/// prompt, and refuses one that is over the client's limit.
+fn prefetch_wrap(
+    client: &str,
+    read_hint: bool,
+    compact_lookup: bool,
+    result: &CallToolResult,
+) -> Result<String> {
+    let answer: String = result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+        .collect();
+    let context = if compact_lookup {
+        format!(
+            "{COMPACT_LOOKUP_HEADER}\n<oko-answer>\n{}\n</oko-answer>",
+            answer.trim_end()
+        )
+    } else {
+        oko::prefetch::wrap(client, read_hint, &answer)
+    };
+    diagnostics::event("prefetch.wrapped", || {
+        json!({"client": client,
+            "context": context, "characters": context.chars().count(),
+            "maxCharacters": oko::prefetch::max_context_chars(client),
+            "sha256": diagnostics::digest(context.as_bytes())})
+    });
+    if context.chars().count() > oko::prefetch::max_context_chars(client) {
+        bail!("prefetched answer over the hook limit");
+    }
+    Ok(context)
 }
 
 /// One search's request, resolved: what every route reads.
