@@ -101,85 +101,7 @@ async function answer(prompt, sessionID, onReady) {
   return JSON.parse(text)?.hookSpecificOutput?.additionalContext;
 }
 
-// OpenCode uses separate Oko processes for prefetch and search. Only trust
-// openings this plugin added and that are still present in the model input.
-const openings = new Map();
-function rememberOpening(part) {
-  if (!part.sessionID || !part.messageID || !part.id) return;
-  openings.delete(part.sessionID);
-  if (openings.size >= 32) openings.delete(openings.keys().next().value);
-  openings.set(part.sessionID, { id: part.id, message: part.messageID, text: part.text });
-}
-
-// Consume whole fences. Never interpret an example inside source as a header.
-function visitExcerpts(text, visit) {
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^\x60{3,}$/.test(lines[i])) continue;
-    const start = i;
-    const header = /^([^\x00-\x1f]+):([1-9]\d*)-([1-9]\d*) \(.+\)$/.exec(lines[i - 1] || "");
-    while (++i < lines.length && lines[i] !== lines[start]) {}
-    if (!header || i === lines.length) continue;
-    const [, path, lo, hi] = header;
-    const body = lines.slice(start + 1, i);
-    if (!Number.isSafeInteger(+hi) || +hi < +lo) continue;
-    visit({ path, lo: +lo, hi: +hi, body, start, end: i });
-  }
-  return lines;
-}
-
-function shortenSearch(opening, output) {
-  if (output.includes("<oko-answer>")) return output;
-  const seen = new Set();
-  visitExcerpts(opening, ({ path, lo, hi, body }) => {
-    for (const line of body) {
-      const number = /^([1-9]\d*)\t/.exec(line);
-      if (number && +number[1] >= lo && +number[1] <= hi) seen.add(path + "\0" + line);
-    }
-  });
-  const edits = [];
-  const note = "(Exact lines already shown in the opening message. Use read to refresh.)";
-  const lines = visitExcerpts(output, ({ path, lo, hi, body, start, end }) => {
-    if (body.length < 12 || body.length !== hi - lo + 1) return;
-    if (!body.every((line, i) => line.startsWith((lo + i) + "\t") && seen.has(path + "\0" + line))) return;
-    if (body.join("\n").length > note.length) edits.push([start, end - start + 1]);
-  });
-  for (const [start, count] of edits.reverse()) lines.splice(start, count, note);
-  return edits.length ? lines.join("\n") : output;
-}
-
-function trimFirstSearch(messages) {
-  const index = messages.findLastIndex(m => m.info.role === "user");
-  if (index < 0 || !messages[index + 1]) return;
-  const user = messages[index];
-  const session = user.info.sessionID;
-  const saved = openings.get(session);
-  if (!saved || saved.message !== user.info.id || user.info.summary) return;
-  if (!user.parts.some(p => p.id === saved.id && p.synthetic && !p.ignored &&
-      p.type === "text" && p.text === saved.text && p.sessionID === session && p.messageID === saved.message)) return;
-  const reply = messages[index + 1];
-  if (reply.info.role !== "assistant" || reply.info.sessionID !== session ||
-      reply.info.parentID !== saved.message || reply.info.summary || reply.info.error) return;
-  const tools = reply.parts.filter(p => p.type === "tool");
-  const part = tools[0];
-  if (tools.length !== 1 || part.tool !== "oko_search" || part.sessionID !== session ||
-      part.messageID !== reply.info.id) return;
-  const state = part.state;
-  if (state.status !== "completed" || state.time?.compacted || typeof state.output !== "string" ||
-      !state.input || !Object.keys(state.input).every(k => ["question", "questions", "intent", "limit"].includes(k))) return;
-  const shorter = shortenSearch(saved.text, state.output);
-  if (shorter === state.output) return;
-  // Copy on write. Keep the original tool result for the UI and stored transcript.
-  const replacement = { ...part, state: { ...state, output: shorter } };
-  messages[index + 1] = { ...reply, parts: reply.parts.map(p => p === part ? replacement : p) };
-}
-
 export const OkoPrefetch = async () => ({
-  ...(process.env.OKO_TRIM_REPEATS === "1" ? {
-    "experimental.chat.messages.transform": async (_, output) => {
-      try { trimFirstSearch(output.messages); } catch { /* Keep the full tool result. */ }
-    },
-  } : {}),
   "chat.message": async (input, output) => {
     try {
       const prompt = output.parts
@@ -222,7 +144,6 @@ export const OkoPrefetch = async () => ({
         text: context,
         synthetic: true,
       });
-      if (process.env.OKO_TRIM_REPEATS === "1") rememberOpening(output.parts.at(-1));
     } catch {
       // A prefetch that fails adds nothing; the prompt goes through as typed.
     }

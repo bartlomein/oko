@@ -52,7 +52,6 @@ impl Client {
             .env_remove("OKO_PREFETCH_GROW")
             .env_remove("OKO_PREFETCH_REFILL")
             .env_remove("OKO_PREFETCH_READ_HINT")
-            .env_remove("OKO_LUPA_SEARCH_FIT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -3544,7 +3543,7 @@ fn a_scoring_models_prompt_answer_gets_dropped_picks_back_and_jevs_stays_as_it_i
         "{jev}"
     );
     assert!(!jev.contains("pub fn retry_later"), "{jev}");
-    for switch in ["a", "b", "0"] {
+    for switch in ["1", "0"] {
         let (context, metrics, search) = answer(false, Some(switch));
         assert_eq!(context, jev, "OKO_PREFETCH_REFILL={switch}");
         assert!(untouched(&metrics) && untouched(&search), "{metrics}");
@@ -3558,12 +3557,12 @@ fn a_scoring_models_prompt_answer_gets_dropped_picks_back_and_jevs_stays_as_it_i
     assert_eq!(shown(&metrics), ["retry_now.rs"], "{metrics}");
     assert!(untouched(&metrics), "{metrics}");
 
-    // By default, and with `a` or `b`: the second pick is back, whole, and
-    // the third, which does not fit, stays out. The agent's own search is
-    // never refilled.
-    for (switch, variant) in [(None, "a"), (Some("a"), "a"), (Some("b"), "b")] {
+    // By default, and with any setting but `0`: the second pick is back,
+    // whole, and the third, which does not fit, stays out. The agent's own
+    // search is never refilled.
+    for switch in [None, Some("1")] {
         let (on, metrics, search) = answer(true, switch);
-        assert_eq!(metrics["refill"], variant, "{metrics}");
+        assert_eq!(metrics["refill"], true, "{metrics}");
         assert_eq!(metrics["droppedPicks"], 2, "{metrics}");
         assert_eq!(metrics["refilledPieces"], 1, "{metrics}");
         assert_eq!(metrics["relatedDropped"], 0, "{metrics}");
@@ -3594,7 +3593,6 @@ fn a_scoring_models_prompt_answer_gets_dropped_picks_back_and_jevs_stays_as_it_i
     let env = [
         ("OKO_RERANKER", "rerank-api"),
         ("OKO_RERANKER_URL", endpoint.as_str()),
-        ("OKO_PREFETCH_REFILL", "a"),
     ];
     let mut client = Client::start_with_env(root.path(), true, None, cache.path(), &env);
     client.initialize();
@@ -3806,126 +3804,6 @@ fn without_jev_a_prefetch_shows_only_definitions_the_prompt_names() {
     assert!(!context.contains("forecast"), "{context}");
 }
 
-#[test]
-fn lupas_own_search_grows_into_its_chunk_when_a_size_is_set_and_no_other_answer_changes() {
-    // The fixture of the prompt answer's grow test: five short definitions
-    // in one 20-line section, accepted for the second of them.
-    let root = tempfile::tempdir().unwrap();
-    let source = [
-        "pub fn load_weather_map() {\n    draw_clouds();\n}\n",
-        "pub fn refresh_expired_token(session: &Session) {\n    session.renew_after_expiry();\n}\n",
-        "pub fn paint_sky() {\n    mix_blue();\n}\n",
-        "pub fn close_door() {\n    turn_key();\n}\n",
-        "pub fn water_plants() {\n    fill_can();\n}\n",
-        "pub fn feed_cat() {\n    open_tin();\n}\n",
-        "pub fn wind_clock() {\n    set_hands();\n}\n",
-    ]
-    .join("\n");
-    fs::write(root.path().join("session.rs"), source).unwrap();
-    let question = "Where does the session refresh an expired token after expiry?";
-    fn score(text: &str) -> f64 {
-        if text.contains("refresh_expired_token") {
-            0.9
-        } else {
-            0.1
-        }
-    }
-    // An agent's own search: its answer and its metrics line.
-    let answer = |reranker: &str, size: Option<&str>, arguments: Value| {
-        let jev = reranker == "jev";
-        let (endpoint, _, done) = if jev {
-            session_provider(|candidate| score(candidate["text"].as_str().unwrap_or("")))
-        } else {
-            rerank_provider(score)
-        };
-        let mut env: Vec<(&str, &str)> = Vec::new();
-        if !jev {
-            env.push(("OKO_RERANKER", reranker));
-            env.push(("OKO_RERANKER_URL", &endpoint));
-            env.push(("OKO_RERANKER_SCORES", "probability"));
-        }
-        if let Some(size) = size {
-            env.push(("OKO_LUPA_SEARCH_FIT", size));
-        }
-        let cache = tempfile::tempdir().unwrap();
-        let provider = jev.then_some(endpoint.as_str());
-        let mut client = Client::start_with_env(root.path(), false, provider, cache.path(), &env);
-        client.initialize();
-        let response = client.search(arguments);
-        done.store(true, std::sync::atomic::Ordering::Release);
-        let text = response["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        (text, response["metrics"].clone())
-    };
-    let one = || json!({"question": question});
-    let untouched = |metrics: &Value| {
-        ["grownLines", "refill", "droppedPicks", "refilledPieces"]
-            .iter()
-            .all(|key| metrics.get(key).is_none())
-            && metrics["responseLimitBytes"] == 16_000
-    };
-
-    // Lupa with the switch unset, or set to something that is no size: the
-    // one definition, as before.
-    let (off, metrics) = answer("lupa", None, one());
-    assert!(
-        off.contains("session.rs:5-7 (complete definition)\n"),
-        "{off}"
-    );
-    assert!(!off.contains("load_weather_map"), "{off}");
-    assert!(untouched(&metrics), "{metrics}");
-    for no_size in ["on", "0", "999", "16001"] {
-        let (same, metrics) = answer("lupa", Some(no_size), one());
-        assert_eq!(same, off, "OKO_LUPA_SEARCH_FIT={no_size}");
-        assert!(untouched(&metrics), "{metrics}");
-    }
-
-    // Lupa with a size: the rest of the chunk the model scored, nothing of
-    // the next chunk, and never more than the size.
-    let (on, metrics) = answer("lupa", Some("8000"), one());
-    assert!(on.contains("session.rs:1-20 (partial excerpt)\n"), "{on}");
-    assert!(
-        on.contains("1\tpub fn load_weather_map() {\n")
-            && on.contains("5\tpub fn refresh_expired_token(session: &Session) {\n")
-            && on.contains("17\tpub fn water_plants() {\n"),
-        "{on}"
-    );
-    assert!(!on.contains("feed_cat"), "{on}");
-    assert_eq!(metrics["grownLines"], 17, "{metrics}");
-    assert_eq!(metrics["responseLimitBytes"], 8_000, "{metrics}");
-    assert!(
-        metrics["responseBytes"].as_u64() <= Some(8_000),
-        "{metrics}"
-    );
-    for line in off.lines().filter(|line| line.contains('\t')) {
-        assert!(on.contains(line), "{line}");
-    }
-
-    // Several questions in one call keep today's answer.
-    let many = || json!({"questions": [question, "Where is the sky painted blue?"]});
-    let (plain, _) = answer("lupa", None, many());
-    let (sized, metrics) = answer("lupa", Some("8000"), many());
-    assert_eq!(sized, plain);
-    assert!(metrics.get("grownLines").is_none(), "{metrics}");
-
-    // Jev and another rerank-API server: the same bytes, whatever the switch.
-    for reranker in ["jev", "rerank-api"] {
-        let (plain, metrics) = answer(reranker, None, one());
-        assert!(untouched(&metrics), "{reranker} {metrics}");
-        assert!(
-            plain.contains("session.rs:5-7 (complete definition)\n"),
-            "{plain}"
-        );
-        let (sized, metrics) = answer(reranker, Some("8000"), one());
-        assert_eq!(sized, plain, "{reranker}");
-        assert!(untouched(&metrics), "{reranker} {metrics}");
-    }
-}
-
-/// A ranked caller reaches two short methods that are positive but below the
-/// five-result cap. No production-name or task-answer rule is involved.
 fn initial_helper_fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let mut sections = vec![String::from(concat!(

@@ -98,23 +98,14 @@ fn grows(setting: Option<&str>) -> bool {
 }
 
 /// Whether a prompt's answer shows again the picks its size fit dropped
-/// (`put_back_dropped`), and on which side of growing, which spends the same
-/// spare room.
+/// (`put_back_dropped`), into the room left after growing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refill {
     /// The answer as the fit left it.
     Off,
-    /// `a`: grow first, then put back into what is left.
+    /// Grow first, then put back into what is left.
     AfterGrowing,
-    /// `b`: put back first, then grow into what is left.
-    BeforeGrowing,
 }
-
-/// What a scoring model's prompt answer does when `OKO_PREFETCH_REFILL` is
-/// unset or names no variant. The only place the default is written: `a` and
-/// `b` keep their meaning whichever it is. (`a` for now: the first-search
-/// exam's dev half picks it.)
-const REFILL_DEFAULT: Refill = Refill::AfterGrowing;
 
 /// `OKO_PREFETCH_REFILL`, read for a prompt's answer.
 fn prefetch_refill() -> Refill {
@@ -124,9 +115,8 @@ fn prefetch_refill() -> Refill {
     )
 }
 
-/// For a model served over the rerank API (`lupa`, `rerank-api`): `0` is
-/// off, `a` puts back after growing, `b` before, anything else is
-/// [`REFILL_DEFAULT`]. Jev and the hosted decision models are never refilled,
+/// For a model served over the rerank API (`lupa`, `rerank-api`): on unless
+/// the setting is `0`. Jev and the hosted decision models are never refilled,
 /// whatever the setting: they accept two or so candidates a list, so their
 /// fit has almost nothing to drop, and their answers stay as they are.
 fn refills(setting: Option<&str>, backend: Option<&oko::ranking::Backend>) -> Refill {
@@ -135,9 +125,7 @@ fn refills(setting: Option<&str>, backend: Option<&oko::ranking::Backend>) -> Re
     }
     match setting.map(str::trim) {
         Some("0") => Refill::Off,
-        Some("a" | "A") => Refill::AfterGrowing,
-        Some("b" | "B") => Refill::BeforeGrowing,
-        _ => REFILL_DEFAULT,
+        _ => Refill::AfterGrowing,
     }
 }
 
@@ -156,36 +144,6 @@ fn prefetch_read_hint() -> bool {
 fn read_hints(setting: Option<&str>, backend: Option<&oko::ranking::Backend>) -> bool {
     matches!(backend, Some(oko::ranking::Backend::Api(_)))
         && setting.is_none_or(|value| value.trim() != "0")
-}
-
-/// A test switch, off unless `OKO_LUPA_SEARCH_FIT` holds a byte count
-/// (lupa-history ops/oko-followup-1125): for the reranker named `lupa`, an
-/// agent's own one-question search is then finished as a prompt's answer is.
-/// The reply is fitted to that many bytes instead of `MAX_MCP_RESULT_BYTES`,
-/// each excerpt grows towards the whole of the chunks the model scored
-/// (`grow_into_spare_room`) and picks the fit dropped come back while they
-/// fit (`put_back_dropped`). Lupa reads a whole chunk; the excerpt is one
-/// definition out of it, and the lines a fix changed often sit in the chunk
-/// and outside the excerpt.
-fn lupa_search_fit() -> Option<usize> {
-    search_fits(
-        std::env::var("OKO_LUPA_SEARCH_FIT").ok().as_deref(),
-        oko::ranking::Backend::from_env().ok().as_ref(),
-    )
-}
-
-/// Only `lupa`: Jev, the hosted decision models and any other rerank-API
-/// server keep their search answers whatever the setting. A setting that is
-/// not a byte count from 1,000 to `MAX_MCP_RESULT_BYTES` is off.
-fn search_fits(setting: Option<&str>, backend: Option<&oko::ranking::Backend>) -> Option<usize> {
-    if !matches!(backend, Some(oko::ranking::Backend::Api(api)) if api.name == "lupa") {
-        return None;
-    }
-    setting?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|bytes| (1_000..=MAX_MCP_RESULT_BYTES).contains(bytes))
 }
 
 /// Only a successful Lupa judgement may recover positively scored helper
@@ -210,7 +168,7 @@ fn lupa_helper_threshold(
 /// creation"), and each one costs the agent a search of its own. With Lupa as the ranker such a
 /// prompt is searched anyway, and the answer is sent only when Lupa's best raw score reaches
 /// this bar, so chat and chores stay quiet.
-// Test build (Dec 11): 10 for model f, whose cutoff shift lifts scores ~15 (ops/open-gate-f-1211).
+// 10 on the scale Lupa's server returns, which sits about 15 above a bare logit.
 const LUPA_OPEN_GATE: f64 = 10.0;
 
 /// The bar from an optional `OKO_LUPA_OPEN_GATE` value. Unset keeps the default, a finite
@@ -908,30 +866,10 @@ impl OkoServer {
             || input.mode.is_some()
             || !symbols.is_empty()
             || flight.overlapping();
-        // `OKO_LUPA_SEARCH_FIT` (off unless set, `lupa` only): one question,
-        // ranked by the model, with no listing in its place.
-        let configured_fit = lupa_search_fit();
-        let fit = configured_fit.filter(|_| {
-            !self.no_jev
-                && questions.is_empty()
-                && symbols.is_empty()
-                && input.mode.is_none()
-                && found.direct.is_none()
-                && found.lexical_fallback.is_none()
-        });
-        let refill = if fit.is_some() {
-            prefetch_refill()
-        } else {
-            Refill::Off
-        };
         diagnostics::event("context.policy", || {
             json!({"kind": "search",
             "backend": oko::ranking::Backend::from_env().ok().map(|backend| backend.name()),
-            "requestedFitBytes": std::env::var("OKO_LUPA_SEARCH_FIT").ok()
-                .and_then(|value| value.trim().parse::<usize>().ok()),
-            "lupaFitEligibleSetting": configured_fit, "appliedFitBytes": fit,
-            "limitBytes": fit.map_or(limit, |bytes| limit.min(bytes)),
-            "grow": fit.is_some(), "refill": format!("{refill:?}"), "explicit": explicit,
+            "limitBytes": limit, "explicit": explicit,
             "gates": {"localOnly": self.no_jev, "multipleQuestions": !questions.is_empty(),
                 "symbols": !symbols.is_empty(), "mode": input.mode,
                 "directAnswer": found.direct.is_some(), "lexicalFallback": found.lexical_fallback,
@@ -943,14 +881,14 @@ impl OkoServer {
             &notes,
             &found.candidates,
             found.direct.is_some(),
-            fit.map_or(limit, |bytes| limit.min(bytes)),
+            limit,
             started,
             context_started,
             &self.memory,
             explicit,
             found.pending,
-            fit.is_some(),
-            refill,
+            false,
+            Refill::Off,
             None,
         )
     }
@@ -2808,38 +2746,28 @@ fn packet_result(
                     continue;
                 }
             }
-            // Picks the fit dropped come back before the room is grown into
-            // (`b`) or after (`a`); with the switch off none of this runs.
+            // Picks the fit dropped come back after the room is grown into;
+            // with refilling off none of this runs.
             let refilled = |packet: &mut oko::context::ContextPacket,
                             metadata: &mut Value,
                             answer: (CallToolResult, usize)|
              -> Result<(CallToolResult, usize)> {
-                let variant = if refill == Refill::BeforeGrowing {
-                    "b"
-                } else {
-                    "a"
-                };
-                metadata["refill"] = json!(variant);
+                metadata["refill"] = json!(true);
                 metadata["droppedPicks"] = json!(packet.dropped_picks().len());
-                diagnostics::event("context.refill_before", || {
-                    json!({"variant": variant,
-                    "packet": packet.diagnostic_snapshot()})
-                });
+                diagnostics::event(
+                    "context.refill_before",
+                    || json!({"packet": packet.diagnostic_snapshot()}),
+                );
                 let back = put_back_dropped(packet, &notes, candidates, direct_answer, limit)?;
                 metadata["refilledPieces"] = json!(back.as_ref().map_or(0, |back| back.pieces));
                 metadata["relatedDropped"] = json!(back.as_ref().map_or(0, |back| back.related));
                 diagnostics::event("context.refill_after", || {
-                    json!({"variant": variant,
+                    json!({
                     "pieces": back.as_ref().map_or(0, |back| back.pieces),
                     "relatedDropped": back.as_ref().map_or(0, |back| back.related),
                     "packet": packet.diagnostic_snapshot()})
                 });
                 Ok(back.map_or(answer, |back| (back.result, back.size)))
-            };
-            let (result, size) = if refill == Refill::BeforeGrowing {
-                refilled(&mut packet, &mut metadata, (result, size))?
-            } else {
-                (result, size)
             };
             // The excerpts as fitted: a later search that finds one again
             // gets its stub although this answer showed it inside a grown one.
@@ -3069,8 +2997,8 @@ fn rendered(
 }
 
 /// A prompt's answer that fits with room to spare shows more of what the
-/// ranker chose. On the first-search exam's logged answers over half the
-/// excerpts were one definition out of the chunk the ranker had scored, some
+/// ranker chose. In logged first answers over half the excerpts were one
+/// definition out of the chunk the ranker had scored, some
 /// a line or two of it, while a quarter of the hook's room went unused; the
 /// lines a fix changed sat a dozen lines outside. Best match first, each
 /// excerpt grows towards the whole of the ranked chunks it came from, a line
@@ -4327,7 +4255,7 @@ mod tests {
     }
 
     #[test]
-    fn refilling_is_for_scoring_models_only_and_each_variant_has_its_own_name() {
+    fn refilling_is_for_scoring_models_only_and_zero_turns_it_off() {
         use oko::ranking::Backend;
         let settings = [
             None,
@@ -4376,8 +4304,7 @@ mod tests {
             }
         }
 
-        // A model served over the rerank API: `0`, `a` and `b` by name,
-        // anything else the default, which is one constant.
+        // A model served over the rerank API: on unless the setting is `0`.
         let lupa = backend(&[]);
         let named = backend(&[("OKO_RERANKER", "lupa")]);
         let api = backend(&[
@@ -4389,75 +4316,8 @@ mod tests {
             let on = |setting| refills(setting, backend.as_ref().ok());
             assert_eq!(on(Some("0")), Refill::Off);
             assert_eq!(on(Some(" 0\n")), Refill::Off);
-            assert_eq!(on(Some("a")), Refill::AfterGrowing);
-            assert_eq!(on(Some("A")), Refill::AfterGrowing);
-            assert_eq!(on(Some("b")), Refill::BeforeGrowing);
-            assert_eq!(on(Some(" B\n")), Refill::BeforeGrowing);
-            for other in [None, Some(""), Some("1"), Some("off"), Some("ab")] {
-                assert_eq!(on(other), REFILL_DEFAULT, "{other:?}");
-            }
-        }
-        // For now.
-        assert_eq!(REFILL_DEFAULT, Refill::AfterGrowing);
-    }
-
-    #[test]
-    fn only_lupas_own_search_is_fitted_and_grown_and_only_when_a_size_is_set() {
-        use oko::ranking::Backend;
-        let sizes = [
-            None,
-            Some("8000"),
-            Some(" 7500\n"),
-            Some("16000"),
-            Some("on"),
-        ];
-
-        // Jev, the hosted decision models, another rerank-API server and a
-        // reranker setting that names none: never, whatever the switch says.
-        let jev = backend(&[("OKO_RERANKER", "jev")]);
-        let clef = backend(&[
-            ("OKO_RERANKER", "clef"),
-            ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
-            ("CLOUDFLARE_API_TOKEN", "test-token"),
-        ]);
-        let openai = backend(&[
-            ("OKO_RERANKER", "openai-decisions"),
-            ("OPENAI_API_KEY", "test-key"),
-        ]);
-        let api = backend(&[
-            ("OKO_RERANKER", "rerank-api"),
-            ("OKO_RERANKER_URL", "http://host:9"),
-        ]);
-        let unknown = backend(&[("OKO_RERANKER", "nonsense")]);
-        assert_eq!(jev.as_ref().ok(), Some(&Backend::Jev));
-        assert!(matches!(clef, Ok(Backend::Decisions(_))));
-        assert!(matches!(openai, Ok(Backend::Decisions(_))));
-        assert!(matches!(&api, Ok(Backend::Api(api)) if api.name == "rerank-api"));
-        assert!(unknown.is_err());
-        for backend in [&jev, &clef, &openai, &api, &unknown] {
-            for setting in sizes {
-                assert_eq!(
-                    search_fits(setting, backend.as_ref().ok()),
-                    None,
-                    "{backend:?} {setting:?}"
-                );
-            }
-        }
-
-        // Lupa, by default or by name: off unless the switch is a byte
-        // count a search reply may have.
-        let lupa = backend(&[]);
-        let named = backend(&[("OKO_RERANKER", "lupa")]);
-        for backend in [&lupa, &named] {
-            assert!(matches!(backend, Ok(Backend::Api(api)) if api.name == "lupa"));
-            let fit = |setting| search_fits(setting, backend.as_ref().ok());
-            assert_eq!(fit(None), None);
-            assert_eq!(fit(Some("8000")), Some(8_000));
-            assert_eq!(fit(Some(" 7500\n")), Some(7_500));
-            assert_eq!(fit(Some("1000")), Some(1_000));
-            assert_eq!(fit(Some("16000")), Some(MAX_MCP_RESULT_BYTES));
-            for off in ["", "0", "1", "on", "a", "999", "16001", "-8000", "8000.5"] {
-                assert_eq!(fit(Some(off)), None, "{off:?}");
+            for other in [None, Some(""), Some("1"), Some("a"), Some("off")] {
+                assert_eq!(on(other), Refill::AfterGrowing, "{other:?}");
             }
         }
     }
@@ -4596,7 +4456,6 @@ mod tests {
     }
 
     const FIVE: [&str; 5] = ["alpha", "beta", "gamma", "delta", "epsilon"];
-    const BOTH: [Refill; 2] = [Refill::AfterGrowing, Refill::BeforeGrowing];
 
     /// `alpha` calls two helpers defined in another file, which a packet
     /// shows as related definitions (`helpers.rs:1-10` and `12-41`); `beta`
@@ -4710,7 +4569,8 @@ mod tests {
             for grow in [false, true] {
                 let off = reply(&small, limit, grow, Refill::Off).unwrap();
                 assert_eq!(files_shown(&off.0), ["alpha", "beta", "helpers", "helpers"]);
-                for refill in BOTH {
+                {
+                    let refill = Refill::AfterGrowing;
                     assert_eq!(reply(&small, limit, grow, refill).unwrap(), off);
                 }
             }
@@ -4725,7 +4585,8 @@ mod tests {
             for grow in [false, true] {
                 let off = reply(&alone, limit, grow, Refill::Off).unwrap();
                 assert_eq!(files_shown(&off.0)[0], "alpha", "{limit}");
-                for refill in BOTH {
+                {
+                    let refill = Refill::AfterGrowing;
                     assert_eq!(reply(&alone, limit, grow, refill).unwrap(), off, "{limit}");
                 }
                 cut += usize::from(!off.0.contains("fn helper_two"));
@@ -4744,7 +4605,8 @@ mod tests {
         let (off, _) = reply(&packet, limit, false, Refill::Off).unwrap();
         // The fit steps its budget by the packet's JSON size: it stops short.
         assert_eq!(files_shown(&off), ["alpha", "beta"], "{off}");
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let (on, size) = reply(&packet, limit, false, refill).unwrap();
             assert_eq!(files_shown(&on), ["alpha", "beta", "gamma"], "{on}");
             assert!(size <= limit);
@@ -4755,7 +4617,8 @@ mod tests {
         let (all, _) = reply(&packet, MAX_MCP_RESULT_BYTES, false, Refill::Off).unwrap();
         let limit = room_for(&packet, 100);
         assert_eq!(files_shown(&all), FIVE);
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             assert_eq!(reply(&packet, limit, false, refill).unwrap().0, all);
         }
 
@@ -4767,7 +4630,8 @@ mod tests {
         let limit = room_for(&picks(&corpus, &["alpha", "beta", "delta"]), 100);
         let (off, _) = reply(&parts, limit, false, Refill::Off).unwrap();
         assert_eq!(files_shown(&off), ["alpha", "delta"], "{off}");
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let (on, size) = reply(&parts, limit, false, refill).unwrap();
             assert_eq!(files_shown(&on), ["alpha", "beta", "delta"], "{on}");
             assert!(size <= limit);
@@ -4787,7 +4651,8 @@ mod tests {
         let limit = room_for(&picks(&corpus, &["alpha", "beta", "delta"]), 100);
         let (off, _) = reply(&packet, limit, false, Refill::Off).unwrap();
         assert_eq!(files_shown(&off), ["alpha"], "{off}");
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let (on, size) = reply(&packet, limit, false, refill).unwrap();
             // `gamma` and `epsilon` are too long even as their windows.
             assert_eq!(files_shown(&on), ["alpha", "beta", "delta"], "{on}");
@@ -4809,7 +4674,8 @@ mod tests {
         let limit = size + 120;
         let (off, _) = reply(&long, limit, false, Refill::Off).unwrap();
         assert_eq!(files_shown(&off), ["alpha"], "{off}");
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let (on, size) = reply(&long, limit, false, refill).unwrap();
             assert_eq!(files_shown(&on), ["alpha", "gamma"], "{on}");
             assert!(on.contains("gamma.rs:1-60 (partial excerpt)\n"), "{on}");
@@ -4831,7 +4697,8 @@ mod tests {
         let (off, _) = reply(&packet, limit, false, Refill::Off).unwrap();
         assert_eq!(files_shown(&off), ["alpha", "helpers", "helpers"], "{off}");
         assert!(off.contains(one) && off.contains(two), "{off}");
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             // `helper_two`, the last, makes room for `beta`; `helper_one`
             // stays, since `beta` needs no more.
             let (on, size) = reply(&packet, limit, false, refill).unwrap();
@@ -4850,7 +4717,8 @@ mod tests {
         let limit = room_for(&packet, 100);
         let (off, _) = reply(&three, limit, false, Refill::Off).unwrap();
         assert_eq!(files_shown(&off), ["alpha", "helpers", "helpers"], "{off}");
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let (on, size) = reply(&three, limit, false, refill).unwrap();
             assert_eq!(
                 files_shown(&on),
@@ -4881,7 +4749,8 @@ mod tests {
             for limit in (300..=whole + 200).step_by(61) {
                 for grow in [false, true] {
                     let off = reply(&packet, limit, grow, Refill::Off);
-                    for refill in BOTH {
+                    {
+                        let refill = Refill::AfterGrowing;
                         let on = reply(&packet, limit, grow, refill);
                         // Too small for the first piece either way.
                         let (Some((off, _)), Some((on, size))) = (&off, &on) else {
@@ -4928,24 +4797,8 @@ mod tests {
         assert_eq!(a, today);
         assert_eq!(files_shown(&a), ["lib"], "{a}");
 
-        // Putting back first spends it on `beta`; the section grows into
-        // what is left.
-        let (b, size) = reply(&packet, limit, true, Refill::BeforeGrowing).unwrap();
-        assert!(size <= limit);
-        assert_eq!(files_shown(&b), ["lib", "beta"], "{b}");
-        assert!(b.contains("beta.rs:1-22 (whole file)\n"), "{b}");
-        assert!(b.contains("10\tfn refresh_token() {\n"), "{b}");
-        assert!(section_lines(&a) > section_lines(&b), "{a}\n{b}");
-        assert_ne!(a, b);
-
-        // Without growing the two are one: `beta` back, nothing else.
+        // Without growing, `beta` comes back and nothing else changes.
         let (plain, _) = reply(&packet, limit, false, Refill::AfterGrowing).unwrap();
-        assert_eq!(
-            reply(&packet, limit, false, Refill::BeforeGrowing)
-                .unwrap()
-                .0,
-            plain
-        );
         assert!(
             plain.starts_with("lib.rs:10-17 (complete definition)\n"),
             "{plain}"
@@ -5002,7 +4855,8 @@ mod tests {
         let off = remembered(&dropped, limit, &memory, false, Refill::Off);
         assert_eq!(files_shown(&off), ["alpha"], "{off}");
         assert!(ranges(&memory, "beta.rs").is_empty());
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let memory = Mutex::new(Memory::default());
             let on = remembered(&dropped, limit, &memory, false, refill);
             assert_eq!(files_shown(&on), ["alpha", "beta"], "{on}");
@@ -5017,25 +4871,6 @@ mod tests {
             );
             assert!(!again.contains("step_beta_3"), "{again}");
         }
-
-        // Put back and then grown: remembered as fitted and as sent, like
-        // any excerpt that grew. (The limit: `gamma` narrowed fits beside
-        // `alpha`, with a line or two to spare, yet the fit drops it.)
-        let long = picks(&corpus, &["alpha", "gamma"]);
-        let narrowed = reply(&long, room_for(&long, 0) - 400, false, Refill::Off).unwrap();
-        assert_eq!(files_shown(&narrowed.0), ["alpha", "gamma"]);
-        let limit = narrowed.1 + 120;
-        let memory = Mutex::new(Memory::default());
-        let off = remembered(&long, limit, &memory, true, Refill::Off);
-        assert_eq!(files_shown(&off), ["alpha"], "{off}");
-        assert!(ranges(&memory, "gamma.rs").is_empty());
-        let memory = Mutex::new(Memory::default());
-        let grown = remembered(&long, limit, &memory, true, Refill::BeforeGrowing);
-        assert_eq!(files_shown(&grown), ["alpha", "gamma"], "{grown}");
-        let sent = ranges(&memory, "gamma.rs");
-        assert_eq!(sent.len(), 2, "{sent:?}");
-        assert_eq!(sent[0], (1, 60));
-        assert!(sent[1].1 > 60 && grown.contains(&format!("gamma.rs:1-{} (", sent[1].1)));
     }
 
     #[test]
@@ -5219,11 +5054,8 @@ mod tests {
         assert!(!kept.contains("beta.rs"), "{kept}");
 
         // Into room that is free the stub does come back, beside both.
-        for (grow, refill) in [
-            (false, Refill::AfterGrowing),
-            (false, Refill::BeforeGrowing),
-            (true, Refill::BeforeGrowing),
-        ] {
+        {
+            let (grow, refill) = (false, Refill::AfterGrowing);
             let stub = remembered(&packet, limit, &session(true), grow, refill);
             assert_eq!(
                 files_shown(&stub),
@@ -5269,7 +5101,8 @@ mod tests {
         let limit = room_for(&picks(&corpus, &["alpha", "beta"]), 100);
         let (off, _) = reply(&packet, limit, false, Refill::Off).unwrap();
         assert_eq!(files_shown(&off), ["alpha"], "{off}");
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             // Only what the ranker picked is put back.
             let (on, size) = reply(&packet, limit, false, refill).unwrap();
             assert_eq!(files_shown(&on), ["alpha", "beta"], "{on}");
@@ -5289,7 +5122,8 @@ mod tests {
                 .is_some_and(|(text, _)| text.starts_with("No relevant code found."))
         };
         let limit = (300..1_000).rev().step_by(10).find(nothing).unwrap();
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let (on, size) = reply(&alone, limit, false, refill).unwrap();
             assert_eq!(files_shown(&on), ["alpha"], "{on}");
             assert!(on.starts_with("alpha.rs:"), "{on}");
@@ -5337,7 +5171,8 @@ mod tests {
         let shown = files_shown(&off).len();
         assert!(off.starts_with(notes) && (1..3).contains(&shown), "{off}");
         assert_eq!(others(&off), named(&FIVE[shown..]));
-        for refill in BOTH {
+        {
+            let refill = Refill::AfterGrowing;
             let (on, size) = beside(&packet, limit, refill);
             assert!(on.starts_with(notes), "{on}");
             assert_eq!(files_shown(&on), FIVE[..3], "{on}");

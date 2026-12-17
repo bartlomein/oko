@@ -14,7 +14,7 @@ def main(root=None, state_name="twenty"):
     env = dict(os.environ)
     if settings.get('reranker', 'jev') == 'lupa':
         # Lupa arm: Oko reranks with the local Lupa server and can never reach Jev: no key is read, every TYPESAFE_*
-        # variable is dropped, and Jev's address points nowhere (as lupa-history's arb_sealed_live.py does).
+        # variable is dropped, and Jev's address points nowhere.
         env = {k: v for k, v in env.items() if not k.startswith(('TYPESAFE_', 'OKO_RERANKER'))}
         env.update(OKO_RERANKER='lupa', OKO_RERANKER_URL=settings['rerankerUrl'], OKO_RERANKER_SCORES='logit',
                    TYPESAFE_BASE_URL='http://127.0.0.1:1', TYPESAFE_API_KEY='lupa-arm-no-jev')

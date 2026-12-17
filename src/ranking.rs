@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-// 60 since 2026-09-25: the four-arm experiment (plans/baselines) put 60
+// 60 since 2026-09-25: a four-arm experiment put 60
 // candidates in a 32 KB request ahead of 30 on Loc-Bench (file@5 78 → 84) and
 // on the real-question replay (named hit 69 → 73%) for 30% more Jev tokens.
 pub const MAX_ITEMS: usize = 60;
@@ -150,9 +150,8 @@ impl RankingIntent {
 }
 
 /// The reranker used when `OKO_RERANKER` is unset. Switching the default is
-/// this one line; every backend stays selectable by name. Lupa since Nov 19
-/// (model q-hard, after its sealed exam: lupa-history ops/sealed-exam-q-hard.md);
-/// `OKO_RERANKER=jev` brings Jev back.
+/// this one line; every backend stays selectable by name. `OKO_RERANKER=jev`
+/// brings Jev back.
 pub const DEFAULT_RERANKER: &str = "lupa";
 /// Where `oko` looks for Lupa when `OKO_RERANKER=lupa` and no URL is given:
 /// the local server in the Lupa repository (`scripts/serve.py`).
@@ -360,12 +359,10 @@ impl Backend {
     pub fn final_order(&self) -> FinalOrder {
         match self {
             Self::Jev => FinalOrder::JEV,
-            // Tuned Nov 14 on ARB dev (lupa-history ops/sealed-exam-plan.md,
-            // "Oko tuned for S"): one live run's own candidates re-ordered
-            // offline, then confirmed by one more live run. Frozen.
-            // `lupa`: tuned for Lupa's model S (runs/s-e68, served by serve.py
-            // with OKO_RERANKER_SCORES=logit); the default model q-hard was
-            // sealed-tested with these same settings (Nov 19).
+            // Tuned on the development half of Agent Retrieval Bench: one
+            // live run's own candidates re-ordered offline, then confirmed by
+            // one more live run. `lupa`: tuned for Lupa's logit scores
+            // (OKO_RERANKER_SCORES=logit).
             Self::Api(api) if api.name == "lupa" => FinalOrder {
                 shown_first: false,
                 connected_weight: 1.0,
@@ -2020,7 +2017,7 @@ mod tests {
         let jev =
             Backend::from_lookup(|name| (name == "OKO_RERANKER").then(|| "jev".into())).unwrap();
         assert_eq!(jev.final_order(), FinalOrder::JEV);
-        // The frozen per-reranker values (ARB dev, Nov 14).
+        // The per-reranker values, tuned on Agent Retrieval Bench's development half.
         let order = |pairs: &'static [(&'static str, &'static str)]| {
             Backend::from_lookup(|name| {
                 pairs
