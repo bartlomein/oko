@@ -220,6 +220,96 @@ pub fn supports(path: &str) -> bool {
     Language::of(path).is_some()
 }
 
+/// Whole lines occupied only by syntax-proven comments. Strings, inline
+/// comments beside code, incomplete trees and unsupported files abstain.
+pub(crate) fn comment_only_lines(
+    path: &str,
+    text: &str,
+) -> Option<std::collections::BTreeSet<usize>> {
+    let language = Language::of(path)?;
+    if text.len() > PARSED_FILE_BYTES {
+        return None;
+    }
+    let mut parser = Parser::new();
+    parser.set_language(&language.grammar()).ok()?;
+    let began = Instant::now();
+    let mut cancel = |_: &tree_sitter::ParseState| began.elapsed() > Duration::from_millis(40);
+    let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
+    let tree = parser.parse_with_options(
+        &mut read,
+        None,
+        Some(ParseOptions::new().progress_callback(&mut cancel)),
+    )?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let lines: Vec<_> = text.split('\n').collect();
+    let mut result = std::collections::BTreeSet::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if began.elapsed() > Duration::from_millis(50) {
+            return None;
+        }
+        if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
+            let a = node.start_position();
+            let b = node.end_position();
+            // Tree-sitter columns are byte offsets. A newline-terminated
+            // comment may end at column zero on the following line.
+            let end = if b.column == 0 && b.row > a.row {
+                b.row - 1
+            } else {
+                b.row
+            };
+            if !lines.get(a.row)?.get(..a.column)?.trim().is_empty() {
+                continue;
+            }
+            if b.column > 0 && !lines.get(b.row)?.get(b.column..)?.trim().is_empty() {
+                continue;
+            }
+            result.extend(a.row + 1..=end + 1);
+        } else {
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+        }
+    }
+    Some(result)
+}
+
+/// Remove only parser-proven static import statements from a complete JS/TS
+/// snippet. Preserve positions and everything outside the imports. An unknown
+/// or partial snippet abstains; it cannot prove a declaration is an import.
+pub(crate) fn mask_static_imports(path: &str, text: &str) -> Option<String> {
+    let language = Language::of(path)?;
+    if !language.relationships() || text.len() > 64 * 1024 {
+        return None;
+    }
+    let mut parser = Parser::new();
+    parser.set_language(&language.grammar()).ok()?;
+    let started = Instant::now();
+    let mut cancel = |_: &tree_sitter::ParseState| started.elapsed() > Duration::from_millis(10);
+    let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
+    let tree = parser.parse_with_options(
+        &mut read,
+        None,
+        Some(ParseOptions::new().progress_callback(&mut cancel)),
+    )?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let mut output = text.as_bytes().to_vec();
+    let mut cursor = tree.root_node().walk();
+    for node in tree.root_node().named_children(&mut cursor) {
+        if node.kind() == "import_statement" {
+            for byte in &mut output[node.byte_range()] {
+                if !matches!(*byte, b'\n' | b'\r') {
+                    *byte = b' ';
+                }
+            }
+        }
+    }
+    String::from_utf8(output).ok()
+}
+
 #[derive(Default)]
 pub struct NavigationPreparer {
     parsers: HashMap<Language, Parser>,
@@ -1681,6 +1771,15 @@ impl NavigationIndex {
             && self.paths.get(path).is_some_and(|file| {
                 let facts = &self.files[*file].1;
                 facts.valid && !facts.partial && !facts.definitions_only
+            })
+    }
+    /// Complete syntax/definition boundaries, including languages whose
+    /// relationships are still lexical. This does not prove call resolution.
+    pub fn has_complete_syntax(&self, path: &str) -> bool {
+        supports(path)
+            && self.paths.get(path).is_some_and(|file| {
+                let facts = &self.files[*file].1;
+                facts.valid && !facts.partial
             })
     }
     pub fn coverage(&self) -> &IndexCoverage {

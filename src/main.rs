@@ -123,12 +123,24 @@ fn parse_arguments(args: &[String]) -> Result<Arguments> {
     if parsed.deep && parsed.no_jev {
         bail!("--deep uses Jev and cannot be combined with --no-jev.");
     }
+    if parsed.deep && !parsed.no_jev && !oko::ranking::Backend::from_env()?.needs_typesafe_key() {
+        bail!("--deep uses Jev; set OKO_RERANKER=jev to investigate.");
+    }
     Ok(parsed)
 }
 
+/// The key a reranking search runs with. Only Jev needs a TypeSafe key; any
+/// other backend gets a stand-in so the paths that insist on a key go ahead
+/// (the rerank API sends `OKO_RERANKER_API_KEY` itself, never this value).
 pub(crate) fn api_key(cwd: &Path) -> Result<Option<String>> {
+    if !oko::ranking::Backend::from_env()?.needs_typesafe_key() {
+        return Ok(Some(NO_TYPESAFE_KEY.into()));
+    }
     auth::api_key(cwd)
 }
+
+/// What `api_key` returns when the chosen reranker is not Jev.
+pub(crate) const NO_TYPESAFE_KEY: &str = "not-needed";
 
 fn read_items(path: &Path) -> Result<Vec<oko::RankItem>> {
     let mut bytes = vec![];
@@ -207,6 +219,10 @@ pub(crate) struct CodeRankingStats {
     #[serde(skip)]
     pub runners_up: Vec<CodeResult>,
     pub jev_calls: Vec<JevCallStats>,
+    /// `score` when this reranker's final order is by score alone rather than
+    /// shown excerpts first (`FinalOrder::shown_first`); absent for Jev.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_order: Option<&'static str>,
 }
 
 // Measured on 169 replayed agent questions: at 0.35, 11 of 30 added excerpts held
@@ -223,7 +239,7 @@ pub(crate) struct CandidateScore {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
     /// Proposed for its connection to the strongest matches, not by keywords.
-    /// Its relevance is scaled by `CONNECTED_WEIGHT`.
+    /// Its relevance is scaled by the reranker's `FinalOrder::connected_weight`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub connected: bool,
 }
@@ -274,13 +290,29 @@ pub(crate) fn further_candidates(
     question: &str,
     intent: RankingIntent,
 ) -> Further {
+    let _trace = oko::diagnostics::span("candidates.further", || {
+        json!({
+            "question": question, "intent": intent.name(), "shortlist": shortlist,
+        })
+    });
     // Chosen as the recovery call has always chosen them.
     let keywords = snapshot.rank_excluding(question, intent, shortlist);
     let mut connected = snapshot.connected_to(shortlist, question);
+    oko::diagnostics::event("candidates.further.before_dedup", || {
+        json!({
+            "connected": connected, "keywords": keywords,
+        })
+    });
     connected.retain(|chunk| {
         !keywords.iter().any(|old| {
             (&old.path, old.start_line, old.end_line)
                 == (&chunk.path, chunk.start_line, chunk.end_line)
+        })
+    });
+    oko::diagnostics::event("candidates.further.selected", || {
+        json!({
+            "connected": connected, "keywords": keywords,
+            "deduplication": "remove_connected_locations_already_in_keywords",
         })
     });
     Further {
@@ -289,10 +321,20 @@ pub(crate) fn further_candidates(
     }
 }
 
-// Connected code is judged by criteria of its own, so its relevance is not on
-// the shortlist's scale. At equal weight it crowded keyword candidates out of
-// the list; between 0.3 and 0.5 Agent Retrieval Bench recall was flat.
-const CONNECTED_WEIGHT: f64 = 0.4;
+/// The size of the request `backend` is sent for these items.
+fn request_bytes(
+    backend: &oko::ranking::Backend,
+    question: &str,
+    items: &[oko::RankItem],
+    intent: RankingIntent,
+) -> Result<usize> {
+    let request = if backend.reads_whole_chunks() {
+        oko::ranking::api_request(question, items, intent, "normal", None)
+    } else {
+        oko::ranking::prepare_request_with_intent(question, items, intent)?.0
+    };
+    Ok(serde_json::to_vec(&request)?.len())
+}
 
 /// Relevance of each of `chunks`, by index. A failed or slow request yields
 /// nothing: these candidates are extra, and the search must not depend on them.
@@ -305,11 +347,23 @@ fn judge_beside(
     timeout: std::time::Duration,
     phase: &'static str,
 ) -> (Vec<(usize, f64)>, Vec<JevCallStats>) {
+    let _trace = oko::diagnostics::span("ranking.beside", || {
+        json!({
+            "phase": phase, "question": question, "intent": intent.name(),
+            "chunks": chunks, "timeoutMs": timeout.as_millis(),
+        })
+    });
     let mut calls = Vec::new();
     if chunks.is_empty() {
+        oko::diagnostics::event("ranking.beside.skipped", || json!({"reason": "empty"}));
         return (Vec::new(), calls);
     }
-    let judged = oko::preview::listing_previews_with_context(question, chunks, corpus, intent)
+    let judged = oko::ranking::Backend::from_env()
+        .and_then(|backend| {
+            oko::preview::items_for(&backend, chunks, || {
+                oko::preview::listing_previews_with_context(question, chunks, corpus, intent)
+            })
+        })
         .and_then(|items| {
             ranking::rank_items_with_stats(
                 question,
@@ -331,8 +385,15 @@ fn judge_beside(
                 .into_iter()
                 .map(|(id, score)| (id.parse().expect("IDs generated locally"), score))
                 .collect()
+        });
+    oko::diagnostics::event("ranking.beside.outcome", || {
+        json!({
+            "success": judged.is_ok(), "judged": judged.as_ref().ok(),
+            "calls": calls,
+            "errorPolicy": "failed_extra_candidates_do_not_change_primary_results",
         })
-        .unwrap_or_default();
+    });
+    let judged = judged.unwrap_or_default();
     (judged, calls)
 }
 
@@ -374,6 +435,39 @@ pub(crate) fn rank_code_with_stats(
     intent: RankingIntent,
     further: impl FnOnce() -> Result<Further>,
 ) -> Result<(Vec<CodeResult>, CodeRankingStats)> {
+    let _trace = oko::diagnostics::span("ranking.code", || {
+        let (lexical, patience, recover) = match &reranker {
+            Reranker::Lexical => (true, None, false),
+            Reranker::Jev {
+                patience, recover, ..
+            } => (false, *patience, *recover),
+        };
+        json!({
+            "question": question, "intent": intent.name(), "shortlist": chunks,
+            "corpusChunks": corpus.len(), "lexical": lexical,
+            "patienceMs": patience.map(|value| value.as_millis()), "recover": recover,
+            "resultLimit": search::RESULT_LIMIT,
+            "runnerUpFloor": RUNNER_UP_FLOOR, "runnerUpLimit": RUNNERS_UP,
+        })
+    });
+    let outcome = rank_code_with_stats_inner(question, chunks, corpus, reranker, intent, further);
+    oko::diagnostics::event("ranking.code.outcome", || match &outcome {
+        Ok((results, stats)) => json!({
+            "success": true, "results": results, "stats": stats, "runnersUp": stats.runners_up,
+        }),
+        Err(_) => json!({"success": false, "errorClass": "code_ranking_failed"}),
+    });
+    outcome
+}
+
+fn rank_code_with_stats_inner(
+    question: &str,
+    chunks: &[search::Chunk],
+    corpus: &[search::Chunk],
+    reranker: Reranker,
+    intent: RankingIntent,
+    further: impl FnOnce() -> Result<Further>,
+) -> Result<(Vec<CodeResult>, CodeRankingStats)> {
     let (no_jev, key, patience, recover) = match reranker {
         Reranker::Lexical => (true, None, None, false),
         Reranker::Jev {
@@ -387,6 +481,7 @@ pub(crate) fn rank_code_with_stats(
             .as_deref()
             .is_none_or(|key| config::trim(key).is_empty())
     {
+        oko::diagnostics::event("ranking.code.rejected", || json!({"reason": "missing_key"}));
         bail!(
             "TYPESAFE_API_KEY is required for normal `oko ask`; run `oko auth login`, set it in the environment or .env; use `--no-jev` for explicit lexical-only benchmarking."
         );
@@ -396,6 +491,7 @@ pub(crate) fn rank_code_with_stats(
         ..Default::default()
     };
     let scored: Vec<(search::Chunk, f64)> = if no_jev {
+        oko::diagnostics::event("ranking.code.branch", || json!({"branch": "lexical"}));
         stats.candidates = lexical_candidates(chunks);
         chunks
             .iter()
@@ -404,19 +500,29 @@ pub(crate) fn rank_code_with_stats(
             .collect()
     } else {
         let preview_started = Instant::now();
-        let items = oko::preview::ranking_previews_with_context(question, chunks, corpus, intent)?;
+        let backend = oko::ranking::Backend::from_env()?;
+        let items = oko::preview::items_for(&backend, chunks, || {
+            oko::preview::ranking_previews_with_context(question, chunks, corpus, intent)
+        })?;
         if !items.is_empty() {
-            let (request, _) = oko::ranking::prepare_request_with_intent(question, &items, intent)?;
-            stats.request_bytes = serde_json::to_vec(&request)?.len();
+            stats.request_bytes = request_bytes(&backend, question, &items, intent)?;
         }
         stats.preview_ms = preview_started.elapsed().as_millis() as u64;
         let rerank_started = Instant::now();
         let timeout = patience.unwrap_or(ranking::JEV_TIMEOUT);
         let further = further()?;
+        oko::diagnostics::event("ranking.code.inputs", || {
+            json!({
+                "items": items, "connected": further.connected, "keywords": further.keywords,
+                "timeoutMs": timeout.as_millis(),
+            })
+        });
         let (beside_connected, beside_keywords) = (&further.connected, &further.keywords);
         let (first, beside) = std::thread::scope(|scope| {
             let key = key.as_deref();
+            let connected_context = oko::diagnostics::capture_context();
             let connected = scope.spawn(move || {
+                let _context = oko::diagnostics::enter_context(connected_context);
                 // The implementation criteria exclude tests and callers by
                 // design; those are what a connection finds.
                 let intent = RankingIntent::Related;
@@ -430,7 +536,9 @@ pub(crate) fn rank_code_with_stats(
                     "connected",
                 )
             });
+            let keywords_context = oko::diagnostics::capture_context();
             let keywords = scope.spawn(move || {
+                let _context = oko::diagnostics::enter_context(keywords_context);
                 judge_beside(
                     question,
                     beside_keywords,
@@ -470,8 +578,20 @@ pub(crate) fn rank_code_with_stats(
                 stats.rerank_ms = rerank_started.elapsed().as_millis() as u64;
                 stats.attempts = 1;
                 let Some(reason) = patience.and(provider_unavailable(&stats.jev_calls)) else {
+                    oko::diagnostics::event("ranking.code.fallback", || {
+                        json!({
+                            "allowed": false, "patienceEnabled": patience.is_some(),
+                            "providerUnavailable": provider_unavailable(&stats.jev_calls),
+                            "calls": stats.jev_calls,
+                        })
+                    });
                     return Err(error);
                 };
+                oko::diagnostics::event("ranking.code.fallback", || {
+                    json!({
+                        "allowed": true, "reason": reason, "selected": "lexical", "calls": stats.jev_calls,
+                    })
+                });
                 stats.lexical_fallback = Some(reason);
                 stats.candidates = lexical_candidates(chunks);
                 return Ok((lexical_results(chunks), stats));
@@ -483,12 +603,22 @@ pub(crate) fn rank_code_with_stats(
         stats.attempts = usize::from(!items.is_empty());
         let mut selected = chunks.to_vec();
         let mut ranking = ranking;
+        let final_order = backend.final_order();
+        oko::diagnostics::event("ranking.code.final_order", || {
+            json!({
+                "shownFirst": final_order.shown_first,
+                "connectedWeight": final_order.connected_weight,
+            })
+        });
+        if !final_order.shown_first {
+            stats.final_order = Some("score");
+        }
         let listed = |chunk: &search::Chunk, score: f64, connected: bool| CandidateScore {
             path: chunk.path.clone(),
             start_line: chunk.start_line,
             end_line: chunk.end_line,
             score: Some(if connected {
-                score * CONNECTED_WEIGHT
+                score * final_order.connected_weight
             } else {
                 score
             }),
@@ -511,24 +641,42 @@ pub(crate) fn rank_code_with_stats(
                 .iter()
                 .map(|(index, score)| listed(&further.keywords[*index], *score, false)),
         );
+        oko::diagnostics::event("ranking.code.recovery_gate", || {
+            json!({
+                "selected": ranking.results.is_empty() && !items.is_empty() && recover,
+                "hasAcceptedResults": !ranking.results.is_empty(),
+                "hasItems": !items.is_empty(), "recoveryEnabled": recover,
+            })
+        });
         if ranking.results.is_empty() && !items.is_empty() && recover {
             let recovery_started = Instant::now();
             let mut recovery: Vec<_> = chunks.iter().take(8).cloned().collect();
             recovery.extend(further.keywords.iter().take(8).cloned());
-            let recovery_items =
-                oko::preview::recovery_previews_with_context(question, &recovery, corpus, intent)?;
+            let recovery_items = oko::preview::items_for(&backend, &recovery, || {
+                oko::preview::recovery_previews_with_context(question, &recovery, corpus, intent)
+            })?;
             // Do not spend a second call on the same evidence with different IDs.
             let changed = recovery_items.iter().any(|candidate| {
                 !items
                     .iter()
                     .any(|old| old.source == candidate.source && old.text == candidate.text)
             });
+            oko::diagnostics::event("ranking.code.recovery_evidence", || {
+                json!({
+                    "changed": changed, "chunks": recovery, "items": recovery_items,
+                    "decision": if changed { "rerank" } else { "skip_identical_evidence" },
+                })
+            });
             stats.preview_ms += recovery_started.elapsed().as_millis() as u64;
             if changed {
-                let (request, kept) =
-                    oko::ranking::prepare_request_with_intent(question, &recovery_items, intent)?;
-                stats.request_bytes += serde_json::to_vec(&request)?.len();
-                stats.recovery_candidates = kept.len();
+                stats.request_bytes += request_bytes(&backend, question, &recovery_items, intent)?;
+                stats.recovery_candidates = if backend.reads_whole_chunks() {
+                    recovery_items.len()
+                } else {
+                    oko::ranking::prepare_request_with_intent(question, &recovery_items, intent)?
+                        .1
+                        .len()
+                };
                 let started = Instant::now();
                 let recovered = ranking::rank_items_with_stats(
                     question,
@@ -554,9 +702,22 @@ pub(crate) fn rank_code_with_stats(
                             .and(provider_unavailable(&stats.jev_calls))
                             .is_some() =>
                     {
+                        oko::diagnostics::event("ranking.code.recovery_failed", || {
+                            json!({
+                                "reason": provider_unavailable(&stats.jev_calls),
+                                "policy": "keep_primary_irrelevant_result", "calls": stats.jev_calls,
+                            })
+                        });
                         return Ok((Vec::new(), stats));
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        oko::diagnostics::event("ranking.code.recovery_failed", || {
+                            json!({
+                                "policy": "propagate_error", "calls": stats.jev_calls,
+                            })
+                        });
+                        return Err(error);
+                    }
                 };
                 stats.recovered = !ranking.results.is_empty();
                 selected = recovery;
@@ -613,6 +774,13 @@ pub(crate) fn rank_code_with_stats(
             b_score
                 .total_cmp(a_score)
                 .then_with(|| search::compare_chunks(a, b))
+        });
+        oko::diagnostics::event("ranking.code.result_limit", || {
+            json!({
+                "orderedAccepted": scored,
+                "resultLimit": search::RESULT_LIMIT,
+                "discardedAfterLimit": scored.len().saturating_sub(search::RESULT_LIMIT),
+            })
         });
         scored.truncate(search::RESULT_LIMIT);
         scored
@@ -858,7 +1026,7 @@ fn run() -> Result<()> {
             eprintln!("Notice: {notice}");
         }
         if parsed.json {
-            let mut output = serde_json::json!({"question": parsed.question, "ranking": if parsed.no_jev { "lexical" } else { "jev" }, "results": results});
+            let mut output = serde_json::json!({"question": parsed.question, "ranking": if parsed.no_jev { "lexical" } else { "jev" }, "reranker": if parsed.no_jev { None } else { oko::ranking::Backend::from_env().ok().map(|backend| backend.name()) }, "results": results});
             output["cache"] = serde_json::to_value(workspace.timings)?;
             if let Some(metadata) = investigation {
                 output["investigation"] = metadata;
@@ -907,11 +1075,29 @@ fn run() -> Result<()> {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    let outcome = {
+        let _trace = oko::diagnostics::span("command", || {
+            let command = env::args().nth(1);
+            let name = match command.as_deref() {
+                Some(
+                    "ask" | "rank" | "mcp" | "hook" | "auth" | "setup" | "upgrade" | "stats"
+                    | "benchmark" | "benchmark-items",
+                ) => command.as_deref(),
+                _ => None,
+            };
+            json!({"name": name, "version": env!("CARGO_PKG_VERSION")})
+        });
+        let outcome = run();
+        oko::diagnostics::event("command.outcome", || json!({"success": outcome.is_ok()}));
+        outcome
+    };
+    if let Err(error) = outcome {
+        oko::diagnostics::flush();
         eprintln!("Error: {error:#}");
         std::process::exit(1);
     }
     update_notice(&env::args().skip(1).collect::<Vec<_>>());
+    oko::diagnostics::flush();
 }
 
 /// After a command typed in a terminal: "Oko X is out" when a newer release

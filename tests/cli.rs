@@ -40,6 +40,8 @@ fn command(cwd: &Path) -> TestCommand {
         .env_remove("OKO_NO_JEV_LOG")
         .env_remove("TYPESAFE_API_KEY")
         .env_remove("TYPESAFE_DEFAULT_MODEL")
+        // These tests fake Jev's server; Lupa is the default reranker.
+        .env("OKO_RERANKER", "jev")
         .env("TYPESAFE_BASE_URL", "http://127.0.0.1:1");
     TestCommand {
         command,

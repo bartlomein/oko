@@ -45,6 +45,14 @@ impl Client {
             .env("OKO_NO_CACHE", "0")
             .env("TYPESAFE_API_KEY", "")
             .env_remove("TYPESAFE_DEFAULT_MODEL")
+            // These tests fake Jev's server; Lupa is the default reranker.
+            .env("OKO_RERANKER", "jev")
+            // A switch exported in the shell that runs the tests must not
+            // decide what "unset" means in them.
+            .env_remove("OKO_PREFETCH_GROW")
+            .env_remove("OKO_PREFETCH_REFILL")
+            .env_remove("OKO_PREFETCH_READ_HINT")
+            .env_remove("OKO_LUPA_SEARCH_FIT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -240,6 +248,78 @@ fn fixture() -> tempfile::TempDir {
     .unwrap();
     temp
 }
+#[test]
+fn followup_schema_matches_backend_capabilities() {
+    let root = fixture();
+    let cache = tempfile::tempdir().unwrap();
+    for (backend, offline, supported) in [
+        ("jev", true, false),
+        ("lupa", false, false),
+        ("jev", false, true),
+    ] {
+        let mut client = Client::start_with_env(
+            root.path(),
+            offline,
+            Some("http://127.0.0.1:9"),
+            cache.path(),
+            &[("OKO_RERANKER", backend)],
+        );
+        client.initialize();
+        let listed = client.request("tools/list", json!({}));
+        let props = &listed["result"]["tools"][0]["inputSchema"]["properties"];
+        assert!(props.get("question").is_some());
+        for key in ["deep", "max_steps"] {
+            assert_eq!(props.get(key).is_some(), supported, "{backend} {key}");
+        }
+        if !supported {
+            let response = client.search(json!({"question":"token","deep":true}));
+            assert_eq!(response["result"]["isError"], true);
+        }
+    }
+}
+
+#[test]
+fn followup_missing_names_use_only_an_explicit_question() {
+    let root = fixture();
+    let sub = root.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("local.rs"), "fn validate_token() {}\n").unwrap();
+    let mut client = Client::start(root.path(), true, None);
+    client.initialize();
+    for request in [
+        json!({"symbols":"NoSuchName","question":"validate_token","directory":"sub"}),
+        json!({"symbols":"NoSuchName","questions":["validate_token"],"directory":"sub"}),
+    ] {
+        let response = client.search(request);
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(response["result"]["isError"], false, "{text}");
+        assert!(
+            text.contains("NoSuchName")
+                && text.contains("no definition")
+                && text.contains("Showing results for the question instead."),
+            "{text}"
+        );
+        assert!(
+            text.contains("local.rs:") && !text.contains("auth.rs:"),
+            "{text}"
+        );
+    }
+    for question in ["", "   "] {
+        let response = client.search(json!({"symbols":"NoSuchName","question":question}));
+        assert_eq!(response["result"]["isError"], true);
+    }
+    let response = client.search(json!({"symbols":"NoSuchName"}));
+    assert_eq!(response["result"]["isError"], true);
+    let response =
+        client.search(json!({"symbols":"authenticate,NoSuchName","question":"validate_token"}));
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("auth.rs:1-1 (whole file, exact name match)")
+            && !text.contains("Showing results for the question instead."),
+        "{text}"
+    );
+}
+
 #[test]
 fn stdio_handshake_schema_search_and_fresh_files() {
     let root = fixture();
@@ -978,6 +1058,8 @@ fn connected_files_are_judged_beside_the_shortlist_and_only_listed() {
         .unwrap();
     assert_eq!(test_file["connected"], true);
     assert!((test_file["score"].as_f64().unwrap() - 0.9 * 0.4).abs() < 1e-9);
+    // Jev's final order stays shown excerpts first: nothing says otherwise.
+    assert!(packet["retrieval"].get("finalOrder").is_none());
 }
 
 #[test]
@@ -1148,7 +1230,11 @@ fn assert_packet_envelope(response: &Value) -> &Value {
     let asked = packet["retrieval"]["questions"]
         .as_array()
         .map_or(1, Vec::len);
-    assert!(packet["results"].as_array().unwrap().len() <= (3 + 2 * (asked - 1)).min(12));
+    let mut result_limit = 3 + 2 * (asked - 1);
+    if packet["retrieval"]["rustImplsAdded"].as_u64().unwrap_or(0) > 0 {
+        result_limit = result_limit.max(packet["floor"]["pins"].as_array().unwrap().len());
+    }
+    assert!(packet["results"].as_array().unwrap().len() <= result_limit.min(12));
     assert!(packet["related"].as_array().unwrap().len() <= 2);
     assert!(packet["truncated"].is_boolean());
     for phase in [
@@ -2195,6 +2281,287 @@ fn callers_and_tests_questions_get_listings_instead_of_ranked_excerpts() {
     );
 }
 
+/// Direct named lookups must not contact a ranking provider. All configured
+/// endpoints are deliberately closed; a regression into ranking fails the test.
+fn rust_named_lookup(root: &Path, backend: Option<&str>, offline: bool, name: &str) -> Value {
+    let response = rust_named_lookup_args(root, backend, offline, json!({"symbols": name}));
+    assert_eq!(response["metrics"]["retrieval"]["symbols"], json!([name]));
+    response
+}
+
+fn rust_named_lookup_args(root: &Path, backend: Option<&str>, offline: bool, args: Value) -> Value {
+    let cache = tempfile::tempdir().unwrap();
+    let mut env = vec![
+        ("OKO_RERANKER_URL", "http://127.0.0.1:9"),
+        ("TYPESAFE_BASE_URL", "http://127.0.0.1:9"),
+    ];
+    if let Some(backend) = backend {
+        env.push(("OKO_RERANKER", backend));
+    }
+    // Jev validates its credential before choosing the direct route. Passing
+    // this closed endpoint supplies only the client's synthetic test key.
+    let mut client = Client::start_with_env(
+        root,
+        offline,
+        Some("http://127.0.0.1:9"),
+        cache.path(),
+        &env,
+    );
+    client.initialize();
+    let response = client.search(args);
+    assert_packet_envelope(&response);
+    assert!(response["metrics"]["retrieval"]["symbols"].is_array());
+    assert!(response["metrics"]["retrieval"].get("jevCalls").is_none());
+    response
+}
+
+/// Keep definitions far enough apart that existing whole-file and neighbouring
+/// definition rendering cannot supply the implementation without completion.
+fn separated_rust_sections(sections: &[&str]) -> String {
+    sections.join(&format!("\n{}\n", "// gap\n".repeat(100)))
+}
+
+#[test]
+fn lupa_named_rust_lookup_includes_implementation_only_on_its_active_backend() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("capture.rs"),
+        separated_rust_sections(&[
+            "pub enum CaptureBuffer {\n    Bytes(Vec<u8>),\n    Failed(std::io::Error),\n}\n\n",
+            concat!(
+                "impl CaptureBuffer {\n",
+                "    pub fn collect_bytes(reader: &mut impl std::io::Read) -> Self {\n",
+                "        let mut bytes = Vec::new();\n",
+                "        match reader.read_to_end(&mut bytes) {\n",
+                "            Ok(_) => Self::Bytes(bytes),\n",
+                "            Err(error) => Self::Failed(error),\n",
+                "        }\n    }\n}\n\n",
+            ),
+            concat!(
+                "impl std::fmt::Debug for CaptureBuffer {\n",
+                "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n",
+                "        write!(f, \"TRAIT_IMPLEMENTATION_MUST_NOT_BE_APPENDED\")\n",
+                "    }\n}\n\n",
+            ),
+            concat!(
+                "pub struct OtherBuffer;\n",
+                "impl OtherBuffer {\n",
+                "    pub fn unrelated_operation(&self) -> usize { 17 }\n}\n",
+            ),
+        ]),
+    )
+    .unwrap();
+
+    // The test client's default is Jev; explicitly naming it, a generic
+    // rerank API, and disabling Lupa retain exactly the same visible answer.
+    // The application's separate default remains Lupa.
+    let baseline = rust_named_lookup(root.path(), None, false, "CaptureBuffer");
+    let baseline_text = baseline["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        baseline_text.contains("pub enum CaptureBuffer {"),
+        "{baseline}"
+    );
+    assert!(!baseline_text.contains("collect_bytes"), "{baseline}");
+    for (backend, offline) in [
+        ("jev", false),
+        ("rerank-api", false),
+        ("lupa", true),
+        ("jev", true),
+    ] {
+        let unchanged = rust_named_lookup(root.path(), Some(backend), offline, "CaptureBuffer");
+        assert_eq!(
+            unchanged["result"]["content"], baseline["result"]["content"],
+            "backend={backend}, --no-jev={offline}"
+        );
+    }
+
+    let completed = rust_named_lookup(root.path(), Some("lupa"), false, "CaptureBuffer");
+    let text = completed["result"]["content"][0]["text"].as_str().unwrap();
+    for required in [
+        "pub enum CaptureBuffer {",
+        "impl CaptureBuffer {",
+        "reader.read_to_end(&mut bytes)",
+        "Err(error) => Self::Failed(error)",
+    ] {
+        assert!(text.contains(required), "missing {required}: {text}");
+    }
+    for unrelated in [
+        "TRAIT_IMPLEMENTATION_MUST_NOT_BE_APPENDED",
+        "unrelated_operation",
+    ] {
+        assert!(!text.contains(unrelated), "unexpected {unrelated}: {text}");
+    }
+
+    // A question alongside an explicit symbol still takes the existing
+    // direct named route; it must not silently turn into a ranked search.
+    let args = json!({"question": "How does byte capture report a read failure?", "symbols": "CaptureBuffer"});
+    let completed_with_question =
+        rust_named_lookup_args(root.path(), Some("lupa"), false, args.clone());
+    let text = completed_with_question["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("reader.read_to_end(&mut bytes)"), "{text}");
+    assert!(text.contains("Err(error) => Self::Failed(error)"), "{text}");
+    let baseline_with_question = rust_named_lookup_args(root.path(), None, false, args.clone());
+    for (backend, offline) in [("jev", false), ("rerank-api", false), ("lupa", true)] {
+        let unchanged = rust_named_lookup_args(root.path(), Some(backend), offline, args.clone());
+        assert_eq!(
+            unchanged["result"]["content"], baseline_with_question["result"]["content"],
+            "question plus symbols: backend={backend}, --no-jev={offline}"
+        );
+    }
+}
+
+#[test]
+fn lupa_named_rust_implementation_completion_respects_block_and_packet_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let mut oversized = String::from("impl BoundedCapture {\n");
+    // A block that cannot fit the implementation limit is skipped whole;
+    // truncating it could falsely present an incomplete implementation.
+    for i in 0..130 {
+        oversized.push_str(&format!(
+            "    pub fn oversized_operation_{i}(&self) -> usize {{ {i} }}\n"
+        ));
+    }
+    oversized.push_str("}\n\n");
+    let mut sections = vec![String::from("pub struct BoundedCapture;\n"), oversized];
+    for name in [
+        "first_complete_operation",
+        "second_complete_operation",
+        "third_extra_operation",
+    ] {
+        sections.push(format!(
+            "impl BoundedCapture {{\n    pub fn {name}(&self) -> usize {{ 1 }}\n}}\n\n"
+        ));
+    }
+    fs::write(
+        root.path().join("bounded.rs"),
+        separated_rust_sections(&sections.iter().map(String::as_str).collect::<Vec<_>>()),
+    )
+    .unwrap();
+    let response = rust_named_lookup(root.path(), Some("lupa"), false, "BoundedCapture");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("pub struct BoundedCapture;"), "{text}");
+    assert!(text.contains("first_complete_operation"), "{text}");
+    assert!(text.contains("second_complete_operation"), "{text}");
+    assert!(!text.contains("oversized_operation_"), "{text}");
+    assert!(!text.contains("third_extra_operation"), "{text}");
+    assert!(serde_json::to_vec(&response["result"]).unwrap().len() <= 16_000);
+}
+
+#[test]
+fn lupa_named_rust_lookup_does_not_guess_between_same_named_owners() {
+    let root = tempfile::tempdir().unwrap();
+    for (file, marker) in [
+        ("first.rs", "first_owner_only"),
+        ("second.rs", "second_owner_only"),
+    ] {
+        fs::write(
+            root.path().join(file),
+            separated_rust_sections(&[
+                "pub struct AmbiguousCapture;\n",
+                &format!(
+                    "impl AmbiguousCapture {{\n    pub fn {marker}(&self) -> usize {{ 1 }}\n}}\n"
+                ),
+            ]),
+        )
+        .unwrap();
+    }
+    let response = rust_named_lookup(root.path(), Some("lupa"), false, "AmbiguousCapture");
+    let baseline = rust_named_lookup(root.path(), Some("jev"), false, "AmbiguousCapture");
+    assert_eq!(response["result"]["content"], baseline["result"]["content"]);
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("pub struct AmbiguousCapture;"), "{text}");
+    assert!(!text.contains("first_owner_only"), "{text}");
+    assert!(!text.contains("second_owner_only"), "{text}");
+}
+
+#[test]
+fn lupa_named_rust_implementation_keeps_cfg_guards_or_omits_the_block() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("guarded.rs"),
+        separated_rust_sections(&[
+            "pub struct GuardedCapture;\n\n",
+            concat!(
+                "#[cfg(feature = \"fast\")]\n",
+                "impl GuardedCapture {\n",
+                "    pub fn single_line_guarded_operation(&self) -> usize { 1 }\n",
+                "}\n\n",
+            ),
+            concat!(
+                "#[cfg(any(\n",
+                "    feature = \"buffered\",\n",
+                "    feature = \"threaded\"\n",
+                "))]\n",
+                "impl GuardedCapture {\n",
+                "    pub fn multiline_guarded_operation(&self) -> usize { 2 }\n",
+                "}\n",
+            ),
+        ]),
+    )
+    .unwrap();
+    let response = rust_named_lookup(root.path(), Some("lupa"), false, "GuardedCapture");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("pub struct GuardedCapture;"), "{text}");
+    assert!(text.contains("single_line_guarded_operation"), "{text}");
+    assert!(text.contains("#[cfg(feature = \"fast\")]"), "{text}");
+    // The shared renderer cannot reliably retain a multiline attribute. The
+    // Lupa-only completion must skip it rather than imply an unguarded body.
+    assert!(!text.contains("multiline_guarded_operation"), "{text}");
+}
+
+#[test]
+fn lupa_named_rust_completion_keeps_every_requested_type_and_its_implementation() {
+    let root = tempfile::tempdir().unwrap();
+    let definitions = [
+        ("alpha.rs", "AlphaCapture", "capture_alpha"),
+        ("beta.rs", "BetaCapture", "capture_beta"),
+        ("gamma.rs", "GammaCapture", "capture_gamma"),
+        ("delta.rs", "DeltaCapture", "capture_delta"),
+    ];
+    for (file, name, method) in definitions {
+        fs::write(
+            root.path().join(file),
+            separated_rust_sections(&[
+                &format!("pub struct {name};\n"),
+                &format!("impl {name} {{\n    pub fn {method}(&self) -> usize {{ 1 }}\n}}\n"),
+            ]),
+        )
+        .unwrap();
+    }
+    let args = json!({"symbols": "AlphaCapture, BetaCapture, GammaCapture, DeltaCapture"});
+    let completed = rust_named_lookup_args(root.path(), Some("lupa"), false, args.clone());
+    let baseline = rust_named_lookup_args(root.path(), Some("jev"), false, args);
+    let text = completed["result"]["content"][0]["text"].as_str().unwrap();
+    let baseline_text = baseline["result"]["content"][0]["text"].as_str().unwrap();
+    for (index, (_, name, method)) in definitions.into_iter().enumerate() {
+        let declaration = format!("pub struct {name};");
+        assert!(text.contains(&declaration), "missing {name}: {text}");
+        assert!(text.contains(method), "missing {method}: {text}");
+        assert_eq!(
+            baseline_text.contains(&declaration),
+            index < 3,
+            "Jev keeps its existing three-declaration limit: {name}: {baseline_text}"
+        );
+        assert!(
+            !baseline_text.contains(method),
+            "unexpected {method}: {baseline_text}"
+        );
+    }
+    assert_eq!(
+        completed["metrics"]["results"].as_array().unwrap().len(),
+        8,
+        "{completed}"
+    );
+    assert_eq!(
+        baseline["metrics"]["results"].as_array().unwrap().len(),
+        3,
+        "{baseline}"
+    );
+    assert!(serde_json::to_vec(&completed["result"]).unwrap().len() <= 16_000);
+}
+
 #[test]
 fn symbols_and_modes_answer_by_name_and_widely_used_names_get_a_dependents_line() {
     let root = tempfile::tempdir().unwrap();
@@ -2792,6 +3159,41 @@ fn session_provider(
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    provider(move |request| relevance_response(request, &score))
+}
+
+/// A scoring model behind the rerank API (`OKO_RERANKER=rerank-api`): every
+/// document of a request gets `score` of its text, a probability.
+fn rerank_provider(
+    score: impl Fn(&str) -> f64 + Send + Sync + 'static,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    provider(move |request| {
+        let results: Vec<Value> = request["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(index, document)| {
+                json!({"index": index, "relevance_score": score(document.as_str().unwrap())})
+            })
+            .collect();
+        json!({"results": results})
+    })
+}
+
+/// A server that answers every request of a session with `respond` of its
+/// JSON body; returns its endpoint and each request's phase.
+fn provider(
+    respond: impl Fn(&Value) -> Value + Send + Sync + 'static,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     use std::{
         io::Read,
         net::TcpListener,
@@ -2839,12 +3241,57 @@ fn session_provider(
                 .unwrap_or("")
                 .to_owned();
             seen.lock().unwrap().push(phase);
-            let body = serde_json::to_vec(&relevance_response(&request, &score)).unwrap();
+            let body = serde_json::to_vec(&respond(&request)).unwrap();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
             stream.write_all(&body).unwrap();
         }
     });
     (endpoint, phases, done)
+}
+
+#[test]
+fn prose_edits_reach_the_provider_only_for_active_lupa() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("upload.rs"),
+        "// Backend upload retry interval, in seconds.\npub fn upload_delay() -> u64 {\n    4\n}\n",
+    )
+    .unwrap();
+    for (backend, offline) in [
+        ("lupa", false),
+        ("lupa", true),
+        ("jev", false),
+        ("rerank-api", false),
+    ] {
+        let (endpoint, calls, done) = rerank_provider(|_| 0.95);
+        let cache = tempfile::tempdir().unwrap();
+        let mut client = Client::start_with_env(
+            root.path(),
+            offline,
+            Some(&endpoint),
+            cache.path(),
+            &[
+                ("OKO_RERANKER", backend),
+                ("OKO_RERANKER_URL", &endpoint),
+                ("OKO_RERANKER_SCORES", "probability"),
+            ],
+        );
+        client.initialize();
+        let response = client.search(json!({
+            "question": "In the backend upload policy, increase the retry interval to eight seconds.",
+            "prefetch": "opencode:prose-edit-control"
+        }));
+        done.store(true, std::sync::atomic::Ordering::Release);
+        if backend == "lupa" && !offline {
+            assert!(hook_context(&response).unwrap().contains("upload_delay"));
+            assert!(!calls.lock().unwrap().is_empty());
+            assert_eq!(response["metrics"]["prefetch"]["decision"], "inject");
+        } else {
+            assert_eq!(hook_context(&response), None);
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(response["metrics"]["prefetch"]["reason"], "not code");
+        }
+    }
 }
 
 fn hook_context(response: &Value) -> Option<String> {
@@ -2942,6 +3389,330 @@ fn a_code_prompt_is_answered_before_the_first_turn_and_other_prompts_are_not() {
 }
 
 #[test]
+fn a_prompts_answer_shows_more_of_the_ranked_chunk_unless_switched_off() {
+    // Seven short definitions: the parser merges the first five into one
+    // 20-line section, and the ranker accepts it for the second of them.
+    let root = tempfile::tempdir().unwrap();
+    let source = [
+        "pub fn load_weather_map() {\n    draw_clouds();\n}\n",
+        "pub fn refresh_expired_token(session: &Session) {\n    session.renew_after_expiry();\n}\n",
+        "pub fn paint_sky() {\n    mix_blue();\n}\n",
+        "pub fn close_door() {\n    turn_key();\n}\n",
+        "pub fn water_plants() {\n    fill_can();\n}\n",
+        "pub fn feed_cat() {\n    open_tin();\n}\n",
+        "pub fn wind_clock() {\n    set_hands();\n}\n",
+    ]
+    .join("\n");
+    fs::write(root.path().join("session.rs"), source).unwrap();
+    let prompt = "Where does the session refresh an expired token after expiry?";
+    let answer = |env: &[(&str, &str)]| {
+        let (endpoint, _, done) = session_provider(|candidate| {
+            let text = candidate["text"].as_str().unwrap_or("");
+            if text.contains("refresh_expired_token") {
+                0.9
+            } else {
+                0.1
+            }
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let mut client =
+            Client::start_with_env(root.path(), false, Some(&endpoint), cache.path(), env);
+        client.initialize();
+        let response = client.search(json!({"question": prompt, "prefetch": "claude:s1"}));
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let context = hook_context(&response).expect("a code prompt is answered");
+        (context, response["metrics"].clone())
+    };
+
+    // Switched off: the one definition, as before.
+    let (off, metrics) = answer(&[("OKO_PREFETCH_GROW", "0")]);
+    assert!(
+        off.contains("session.rs:5-7 (complete definition)\n"),
+        "{off}"
+    );
+    assert!(!off.contains("load_weather_map"), "{off}");
+    assert!(metrics.get("grownLines").is_none(), "{metrics}");
+    assert_eq!(
+        (
+            &metrics["results"][0]["startLine"],
+            &metrics["results"][0]["endLine"]
+        ),
+        (&json!(5), &json!(7))
+    );
+
+    // By default, and with `1`: the room left shows the rest of the chunk
+    // the ranker accepted, and nothing of the next chunk.
+    for env in [&[][..], &[("OKO_PREFETCH_GROW", "1")][..]] {
+        let (on, metrics) = answer(env);
+        assert!(on.contains("session.rs:1-20 (partial excerpt)\n"), "{on}");
+        assert!(
+            on.contains("1\tpub fn load_weather_map() {\n")
+                && on.contains("5\tpub fn refresh_expired_token(session: &Session) {\n")
+                && on.contains("17\tpub fn water_plants() {\n"),
+            "{on}"
+        );
+        assert!(!on.contains("feed_cat"), "{on}");
+        assert!(on.chars().count() <= 9_600);
+        assert_eq!(metrics["grownLines"], 17, "{metrics}");
+        let result = &metrics["results"][0];
+        assert_eq!(
+            (&result["startLine"], &result["endLine"]),
+            (&json!(1), &json!(20))
+        );
+        assert_eq!(result["definitionComplete"], false);
+        assert_eq!(result["text"].as_str().unwrap().split('\n').count(), 20);
+        // Everything the answer showed before is still in it.
+        for line in off.lines().filter(|line| line.contains('\t')) {
+            assert!(on.contains(line), "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_scoring_models_prompt_answer_gets_dropped_picks_back_and_jevs_stays_as_it_is() {
+    // Three functions the ranker accepts, each so long that the hook's room
+    // holds two of them; the size fit, which steps by JSON size, keeps one.
+    let root = tempfile::tempdir().unwrap();
+    let filler = "retry the failed upload after a timeout ".repeat(4);
+    let filler = filler.trim_end();
+    for name in ["retry_now", "retry_later", "retry_never"] {
+        let mut body = format!("pub fn {name}(job: &Job) -> Result<(), Error> {{\n");
+        for attempt in 0..20 {
+            body.push_str(&format!("    send(job, {attempt})?; // {name}: {filler}\n"));
+        }
+        body.push_str("    Err(Error::GaveUp)\n}\n");
+        fs::write(root.path().join(format!("{name}.rs")), body).unwrap();
+    }
+    let prompt = "Where does the uploader retry a failed upload after a timeout?";
+    fn score(text: &str) -> f64 {
+        ["retry_now", "retry_later", "retry_never"]
+            .iter()
+            .position(|name| text.contains(name))
+            .map_or(0.1, |rank| 0.9 - rank as f64 / 10.0)
+    }
+    // The hook's answer and its metrics line, and the metrics line of the
+    // agent's own search after it; from Jev, or from a scoring model.
+    let answer = |scoring_model: bool, switch: Option<&str>| {
+        let (endpoint, _, done) = if scoring_model {
+            rerank_provider(score)
+        } else {
+            session_provider(|candidate| score(candidate["text"].as_str().unwrap_or("")))
+        };
+        let mut env: Vec<(&str, &str)> = Vec::new();
+        if scoring_model {
+            env.push(("OKO_RERANKER", "rerank-api"));
+            env.push(("OKO_RERANKER_URL", &endpoint));
+        }
+        if let Some(switch) = switch {
+            env.push(("OKO_PREFETCH_REFILL", switch));
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let jev = (!scoring_model).then_some(endpoint.as_str());
+        let mut client = Client::start_with_env(root.path(), false, jev, cache.path(), &env);
+        client.initialize();
+        let response = client.search(json!({"question": prompt, "prefetch": "claude:s1"}));
+        let search = client.search(json!({"question": prompt}));
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let context = hook_context(&response).expect("a code prompt is answered");
+        assert!(context.chars().count() <= 9_600);
+        (
+            context,
+            response["metrics"].clone(),
+            search["metrics"].clone(),
+        )
+    };
+    let shown = |metrics: &Value| -> Vec<String> {
+        metrics["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| result["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let untouched = |metrics: &Value| {
+        ["refill", "droppedPicks", "refilledPieces", "relatedDropped"]
+            .iter()
+            .all(|key| metrics.get(key).is_none())
+    };
+
+    // Jev: the fitted answer, whatever the switch says.
+    let (jev, metrics, _) = answer(false, None);
+    assert_eq!(shown(&metrics), ["retry_now.rs"], "{metrics}");
+    assert!(untouched(&metrics), "{metrics}");
+    assert!(
+        jev.contains("Lower-ranked evidence was omitted to fit the response limit."),
+        "{jev}"
+    );
+    assert!(!jev.contains("pub fn retry_later"), "{jev}");
+    for switch in ["a", "b", "0"] {
+        let (context, metrics, search) = answer(false, Some(switch));
+        assert_eq!(context, jev, "OKO_PREFETCH_REFILL={switch}");
+        assert!(untouched(&metrics) && untouched(&search), "{metrics}");
+    }
+
+    // A scoring model, switched off: the fitted answer too, under the
+    // header a scoring model's answer gets.
+    let (off, metrics, _) = answer(true, Some("0"));
+    let inside = |block: &str| block[block.find("<oko-answer>").unwrap()..].to_owned();
+    assert_eq!(inside(&off), inside(&jev));
+    assert_eq!(shown(&metrics), ["retry_now.rs"], "{metrics}");
+    assert!(untouched(&metrics), "{metrics}");
+
+    // By default, and with `a` or `b`: the second pick is back, whole, and
+    // the third, which does not fit, stays out. The agent's own search is
+    // never refilled.
+    for (switch, variant) in [(None, "a"), (Some("a"), "a"), (Some("b"), "b")] {
+        let (on, metrics, search) = answer(true, switch);
+        assert_eq!(metrics["refill"], variant, "{metrics}");
+        assert_eq!(metrics["droppedPicks"], 2, "{metrics}");
+        assert_eq!(metrics["refilledPieces"], 1, "{metrics}");
+        assert_eq!(metrics["relatedDropped"], 0, "{metrics}");
+        assert_eq!(shown(&metrics), ["retry_now.rs", "retry_later.rs"]);
+        assert!(
+            metrics["responseBytes"].as_u64() <= metrics["responseLimitBytes"].as_u64(),
+            "{metrics}"
+        );
+        assert!(
+            on.contains("retry_later.rs:1-23 (whole file)\n")
+                && on.contains("1\tpub fn retry_later(job: &Job) -> Result<(), Error> {\n")
+                && on.contains("22\t    Err(Error::GaveUp)\n"),
+            "{on}"
+        );
+        assert!(!on.contains("pub fn retry_never"), "{on}");
+        // Everything the fitted answer showed is still in it.
+        for line in off.lines().filter(|line| line.contains('\t')) {
+            assert!(on.contains(line), "{line}");
+        }
+        assert!(untouched(&search), "{search}");
+    }
+
+    // Without a ranker's judgement (`--no-jev`) the hook shows only the
+    // definition the prompt names: nothing was picked, so nothing is
+    // refilled, although the settings name a scoring model.
+    let (endpoint, phases, done) = rerank_provider(score);
+    let cache = tempfile::tempdir().unwrap();
+    let env = [
+        ("OKO_RERANKER", "rerank-api"),
+        ("OKO_RERANKER_URL", endpoint.as_str()),
+        ("OKO_PREFETCH_REFILL", "a"),
+    ];
+    let mut client = Client::start_with_env(root.path(), true, None, cache.path(), &env);
+    client.initialize();
+    let named = client
+        .search(json!({"question": "Explain how retry_now gives up", "prefetch": "claude:s1"}));
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let context = hook_context(&named).expect("a named definition is shown");
+    assert!(context.contains("pub fn retry_now"), "{context}");
+    assert!(untouched(&named["metrics"]), "{named}");
+    assert!(phases.lock().unwrap().is_empty(), "nothing was ranked");
+}
+
+#[test]
+fn a_scoring_models_prompt_answer_opens_with_its_own_header_and_jevs_block_stays_as_it_is() {
+    use oko::prefetch::{CURSOR_HEADER, HEADER, LOCAL_HEADER};
+    let root = upload_fixture();
+    let prompt = "Where does the uploader retry a failed upload after a timeout?";
+    let named = "Explain how retry_upload gives up";
+    fn score(text: &str) -> f64 {
+        if text.contains("retry_upload") {
+            0.9
+        } else {
+            0.1
+        }
+    }
+    // The block the hook injects for `client`. `ranker`: `jev`; `model`, a
+    // scoring model behind the rerank API; `no-jev`, the same settings in
+    // local-only mode; `down`, the same settings with nothing listening.
+    let block = |ranker: &str, client: &str, switch: Option<&str>, prompt: &str| {
+        let (endpoint, _, done) = if ranker == "jev" {
+            session_provider(|candidate| score(candidate["text"].as_str().unwrap_or("")))
+        } else {
+            rerank_provider(score)
+        };
+        let url = if ranker == "down" {
+            "http://127.0.0.1:1"
+        } else {
+            endpoint.as_str()
+        };
+        let mut env: Vec<(&str, &str)> = Vec::new();
+        if ranker != "jev" {
+            env.push(("OKO_RERANKER", "rerank-api"));
+            env.push(("OKO_RERANKER_URL", url));
+        }
+        if let Some(switch) = switch {
+            env.push(("OKO_PREFETCH_READ_HINT", switch));
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let jev = (ranker == "jev").then_some(endpoint.as_str());
+        let mut client_process =
+            Client::start_with_env(root.path(), ranker == "no-jev", jev, cache.path(), &env);
+        client_process.initialize();
+        let response =
+            client_process.search(json!({"question": prompt, "prefetch": format!("{client}:s1")}));
+        done.store(true, std::sync::atomic::Ordering::Release);
+        hook_context(&response).expect("the prompt is answered")
+    };
+    let answer = |block: &str| block[block.find("<oko-answer>").unwrap()..].to_owned();
+
+    // Jev: the block as it was, whatever the switch says.
+    let jev = block("jev", "claude", None, prompt);
+    assert!(
+        jev.starts_with(&format!("{HEADER}\n<oko-answer>\n")),
+        "{jev}"
+    );
+    assert!(jev.contains("pub fn retry_upload"), "{jev}");
+    for switch in ["0", "1", "on"] {
+        assert_eq!(
+            block("jev", "claude", Some(switch), prompt),
+            jev,
+            "{switch}"
+        );
+    }
+
+    // A scoring model: its own header unless the switch is `0`, and the
+    // same answer under either, to the byte.
+    let on = block("model", "claude", None, prompt);
+    let off = block("model", "claude", Some("0"), prompt);
+    assert!(
+        on.starts_with(&format!("{LOCAL_HEADER}\n<oko-answer>\n")),
+        "{on}"
+    );
+    assert!(
+        off.starts_with(&format!("{HEADER}\n<oko-answer>\n")),
+        "{off}"
+    );
+    assert_eq!(answer(&on), answer(&off));
+    assert!(answer(&on).contains("pub fn retry_upload"), "{on}");
+    assert_eq!(on.len(), off.len());
+    assert_eq!(block("model", "claude", Some("1"), prompt), on);
+    assert!(block("model", "codex", None, prompt).starts_with(LOCAL_HEADER));
+    assert!(block("model", "codex", Some("0"), prompt).starts_with(HEADER));
+
+    // Cursor keeps its own header, whichever model ranked and whatever the
+    // switch says.
+    for ranker in ["jev", "model"] {
+        let cursor = block(ranker, "cursor", None, prompt);
+        assert!(
+            cursor.starts_with(&format!("{CURSOR_HEADER}\n<oko-answer>\n")),
+            "{cursor}"
+        );
+        assert_eq!(block(ranker, "cursor", Some("0"), prompt), cursor);
+    }
+
+    // No model's judgement, in local-only mode or because the model did not
+    // answer: the definition the prompt names, under the shared header,
+    // although the settings name a scoring model.
+    for ranker in ["no-jev", "down"] {
+        let unjudged = block(ranker, "claude", None, named);
+        assert!(
+            unjudged.starts_with(&format!("{HEADER}\n<oko-answer>\n")),
+            "{unjudged}"
+        );
+        assert!(unjudged.contains("pub fn retry_upload"), "{unjudged}");
+    }
+}
+
+#[test]
 fn out_of_jev_credit_is_said_plainly_to_the_user_not_papered_over() {
     use std::io::Read;
     use std::net::TcpListener;
@@ -3033,4 +3804,240 @@ fn without_jev_a_prefetch_shows_only_definitions_the_prompt_names() {
     let context = hook_context(&named).expect("a named definition is shown");
     assert!(context.contains("pub fn retry_upload"), "{context}");
     assert!(!context.contains("forecast"), "{context}");
+}
+
+#[test]
+fn lupas_own_search_grows_into_its_chunk_when_a_size_is_set_and_no_other_answer_changes() {
+    // The fixture of the prompt answer's grow test: five short definitions
+    // in one 20-line section, accepted for the second of them.
+    let root = tempfile::tempdir().unwrap();
+    let source = [
+        "pub fn load_weather_map() {\n    draw_clouds();\n}\n",
+        "pub fn refresh_expired_token(session: &Session) {\n    session.renew_after_expiry();\n}\n",
+        "pub fn paint_sky() {\n    mix_blue();\n}\n",
+        "pub fn close_door() {\n    turn_key();\n}\n",
+        "pub fn water_plants() {\n    fill_can();\n}\n",
+        "pub fn feed_cat() {\n    open_tin();\n}\n",
+        "pub fn wind_clock() {\n    set_hands();\n}\n",
+    ]
+    .join("\n");
+    fs::write(root.path().join("session.rs"), source).unwrap();
+    let question = "Where does the session refresh an expired token after expiry?";
+    fn score(text: &str) -> f64 {
+        if text.contains("refresh_expired_token") {
+            0.9
+        } else {
+            0.1
+        }
+    }
+    // An agent's own search: its answer and its metrics line.
+    let answer = |reranker: &str, size: Option<&str>, arguments: Value| {
+        let jev = reranker == "jev";
+        let (endpoint, _, done) = if jev {
+            session_provider(|candidate| score(candidate["text"].as_str().unwrap_or("")))
+        } else {
+            rerank_provider(score)
+        };
+        let mut env: Vec<(&str, &str)> = Vec::new();
+        if !jev {
+            env.push(("OKO_RERANKER", reranker));
+            env.push(("OKO_RERANKER_URL", &endpoint));
+            env.push(("OKO_RERANKER_SCORES", "probability"));
+        }
+        if let Some(size) = size {
+            env.push(("OKO_LUPA_SEARCH_FIT", size));
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let provider = jev.then_some(endpoint.as_str());
+        let mut client = Client::start_with_env(root.path(), false, provider, cache.path(), &env);
+        client.initialize();
+        let response = client.search(arguments);
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (text, response["metrics"].clone())
+    };
+    let one = || json!({"question": question});
+    let untouched = |metrics: &Value| {
+        ["grownLines", "refill", "droppedPicks", "refilledPieces"]
+            .iter()
+            .all(|key| metrics.get(key).is_none())
+            && metrics["responseLimitBytes"] == 16_000
+    };
+
+    // Lupa with the switch unset, or set to something that is no size: the
+    // one definition, as before.
+    let (off, metrics) = answer("lupa", None, one());
+    assert!(
+        off.contains("session.rs:5-7 (complete definition)\n"),
+        "{off}"
+    );
+    assert!(!off.contains("load_weather_map"), "{off}");
+    assert!(untouched(&metrics), "{metrics}");
+    for no_size in ["on", "0", "999", "16001"] {
+        let (same, metrics) = answer("lupa", Some(no_size), one());
+        assert_eq!(same, off, "OKO_LUPA_SEARCH_FIT={no_size}");
+        assert!(untouched(&metrics), "{metrics}");
+    }
+
+    // Lupa with a size: the rest of the chunk the model scored, nothing of
+    // the next chunk, and never more than the size.
+    let (on, metrics) = answer("lupa", Some("8000"), one());
+    assert!(on.contains("session.rs:1-20 (partial excerpt)\n"), "{on}");
+    assert!(
+        on.contains("1\tpub fn load_weather_map() {\n")
+            && on.contains("5\tpub fn refresh_expired_token(session: &Session) {\n")
+            && on.contains("17\tpub fn water_plants() {\n"),
+        "{on}"
+    );
+    assert!(!on.contains("feed_cat"), "{on}");
+    assert_eq!(metrics["grownLines"], 17, "{metrics}");
+    assert_eq!(metrics["responseLimitBytes"], 8_000, "{metrics}");
+    assert!(
+        metrics["responseBytes"].as_u64() <= Some(8_000),
+        "{metrics}"
+    );
+    for line in off.lines().filter(|line| line.contains('\t')) {
+        assert!(on.contains(line), "{line}");
+    }
+
+    // Several questions in one call keep today's answer.
+    let many = || json!({"questions": [question, "Where is the sky painted blue?"]});
+    let (plain, _) = answer("lupa", None, many());
+    let (sized, metrics) = answer("lupa", Some("8000"), many());
+    assert_eq!(sized, plain);
+    assert!(metrics.get("grownLines").is_none(), "{metrics}");
+
+    // Jev and another rerank-API server: the same bytes, whatever the switch.
+    for reranker in ["jev", "rerank-api"] {
+        let (plain, metrics) = answer(reranker, None, one());
+        assert!(untouched(&metrics), "{reranker} {metrics}");
+        assert!(
+            plain.contains("session.rs:5-7 (complete definition)\n"),
+            "{plain}"
+        );
+        let (sized, metrics) = answer(reranker, Some("8000"), one());
+        assert_eq!(sized, plain, "{reranker}");
+        assert!(untouched(&metrics), "{reranker} {metrics}");
+    }
+}
+
+/// A ranked caller reaches two short methods that are positive but below the
+/// five-result cap. No production-name or task-answer rule is involved.
+fn initial_helper_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let mut sections = vec![String::from(concat!(
+        "pub fn finish_session(reader: &mut Collector) -> bool {\n",
+        "    let outcome = reader.collect_result();\n",
+        "    outcome.is_vacant()\n",
+        "}\n",
+    ))];
+    for n in 0..5 {
+        sections.push(format!(
+            "pub fn session_alternative_{n}() -> bool {{\n    false\n}}\n"
+        ));
+    }
+    sections.push(String::from(concat!(
+        "pub struct Collector;\n",
+        "impl Collector {\n",
+        "    fn collect_result(&mut self) -> Outcome {\n",
+        "        Outcome { data: Vec::new() }\n",
+        "    }\n",
+        "}\n",
+        "\n",
+        "pub struct Outcome { data: Vec<u8> }\n",
+        "impl Outcome {\n",
+        "    fn is_vacant(&self) -> bool {\n",
+        "        self.data.is_empty()\n",
+        "    }\n",
+        "}\n",
+    )));
+    let source = separated_rust_sections(&sections.iter().map(String::as_str).collect::<Vec<_>>());
+    fs::write(root.path().join("session.rs"), source).unwrap();
+    root
+}
+
+fn initial_helper_score(text: &str) -> f64 {
+    if text.contains("pub fn finish_session") {
+        0.99
+    } else if text.contains("pub fn session_alternative_") {
+        0.95
+    } else if text.contains("fn collect_result") || text.contains("fn is_vacant") {
+        0.8
+    } else {
+        0.05
+    }
+}
+
+fn initial_helper_answer(backend: &str, threshold: &str, hook: bool, offline: bool) -> Value {
+    let root = initial_helper_fixture();
+    let (endpoint, _, done) = if backend == "jev" {
+        session_provider(|candidate| initial_helper_score(candidate["text"].as_str().unwrap_or("")))
+    } else {
+        rerank_provider(initial_helper_score)
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let env = [
+        ("OKO_RERANKER", backend),
+        ("OKO_RERANKER_URL", endpoint.as_str()),
+        ("OKO_RERANKER_SCORES", "probability"),
+        ("OKO_RERANKER_THRESHOLD", threshold),
+    ];
+    let mut client =
+        Client::start_with_env(root.path(), offline, Some(&endpoint), cache.path(), &env);
+    client.initialize();
+    let mut args = json!({"question": "How does session shutdown decide whether the collected result is empty?"});
+    if hook {
+        args["prefetch"] = json!("opencode:helper-control");
+    }
+    let answer = client.search(args);
+    done.store(true, std::sync::atomic::Ordering::Release);
+    answer
+}
+
+#[test]
+fn lupa_initial_helper_recovery_includes_positive_methods_beyond_the_result_cap() {
+    let answer = initial_helper_answer("lupa", "0.5", true, false);
+    let text = hook_context(&answer).expect("a code prompt is answered");
+    assert!(text.contains("fn collect_result"), "{text}");
+    assert!(text.contains("fn is_vacant"), "{text}");
+    assert!(text.contains("receiver unresolved"), "{text}");
+    assert_eq!(
+        answer["metrics"]["lupaHelpers"]["selectedCount"], 1,
+        "{answer}"
+    );
+    assert!(text.chars().count() <= oko::prefetch::max_context_chars("opencode"));
+    assert!(
+        answer["metrics"]["responseBytes"].as_u64()
+            <= answer["metrics"]["responseLimitBytes"].as_u64()
+    );
+    let selected = answer["metrics"]["lupaHelpers"]["selected"]
+        .as_array()
+        .unwrap();
+    for span in selected {
+        assert_eq!(span["path"], "session.rs");
+        assert!(span["endLine"].as_u64().unwrap() >= span["startLine"].as_u64().unwrap());
+    }
+}
+
+#[test]
+fn initial_helper_recovery_respects_threshold_and_is_absent_from_other_routes() {
+    for (backend, threshold, hook, offline) in [
+        ("lupa", "0.8", true, false), // strict existing relevance threshold
+        ("lupa", "0.5", false, false),
+        ("lupa", "0.5", true, true),
+        ("rerank-api", "0.5", true, false),
+        ("jev", "0.5", true, false),
+    ] {
+        let answer = initial_helper_answer(backend, threshold, hook, offline);
+        assert!(
+            answer["metrics"].get("lupaHelpers").is_none(),
+            "{backend}: {answer}"
+        );
+        if hook && let Some(text) = hook_context(&answer) {
+            assert!(!text.contains("receiver unresolved"), "{backend}: {text}");
+        }
+    }
 }

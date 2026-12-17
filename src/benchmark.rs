@@ -308,8 +308,17 @@ fn execute(args: &[String], cwd: &Path, key: Option<&str>) -> Result<Value> {
     }
     serde_json::from_slice(&bytes).context("CLI failed or returned invalid output")
 }
+/// Whether a CLI result was ranked the way `mode` asked. A "jev" run means
+/// "ranked by the selected reranker": `oko ask` still labels that "jev", and
+/// `oko rank` names the backend (`lupa`, `rerank-api`) when it isn't Jev.
+fn ranked_as(output: &Value, mode: &str) -> bool {
+    output["ranking"] == mode
+        || mode == "jev"
+            && oko::ranking::Backend::from_env()
+                .is_ok_and(|backend| output["ranking"] == backend.name())
+}
 fn parse_code_output(output: &Value, mode: &str) -> Result<Vec<Location>> {
-    if output["ranking"] != mode || !output["results"].is_array() {
+    if !ranked_as(output, mode) || !output["results"].is_array() {
         bail!("Invalid CLI output");
     }
     let results: Vec<Location> = serde_json::from_value(output["results"].clone())?;
@@ -322,7 +331,7 @@ fn parse_code_output(output: &Value, mode: &str) -> Result<Vec<Location>> {
     Ok(results)
 }
 fn parse_item_output(output: &Value, mode: &str) -> Result<(Vec<String>, usize)> {
-    if output["ranking"] != mode {
+    if !ranked_as(output, mode) {
         bail!("Invalid CLI output");
     }
     let results = output["results"].as_array().context("Invalid CLI output")?;

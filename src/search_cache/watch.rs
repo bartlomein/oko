@@ -271,6 +271,7 @@ pub(super) struct WorkspaceWatch {
     root: PathBuf,
     // Dropping the cache/root closes native resources and callback threads.
     _watcher: Option<RecommendedWatcher>,
+    starting: Option<std::sync::mpsc::Receiver<notify::Result<RecommendedWatcher>>>,
     events: Arc<Mutex<Events>>,
     sources: HashMap<String, WorkspaceFile>,
     /// Files read and not indexed (binary, too large, minified, empty), by
@@ -286,41 +287,41 @@ impl WorkspaceWatch {
         let events = Arc::new(Mutex::new(Events::default()));
         let identity = root_identity(root);
         let local = identity.is_some() && local_filesystem(root);
-        if !local {
-            return Self {
-                root: root.to_owned(),
-                _watcher: None,
-                events,
-                sources: HashMap::new(),
-                skipped: HashMap::new(),
-                last_full: None,
-                identity,
-                local,
-            };
-        }
-        let callback_events = Arc::clone(&events);
-        let watcher = RecommendedWatcher::new(
-            move |event| {
-                if let Ok(mut events) = callback_events.lock() {
-                    events.record(event);
-                }
-            },
-            Config::default().with_follow_symlinks(false),
-        )
-        .and_then(|mut watcher| {
-            watcher.watch(root, RecursiveMode::Recursive)?;
-            Ok(watcher)
-        });
-        let watcher = match watcher {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
-                events.lock().expect("new watcher state").record(Err(error));
-                None
+        let starting = if local {
+            let (send, receive) = std::sync::mpsc::channel();
+            let callback_events = Arc::clone(&events);
+            let path = root.to_owned();
+            let spawned = thread::Builder::new()
+                .name("oko-watch-start".into())
+                .spawn(move || {
+                    let result = RecommendedWatcher::new(
+                        move |event| {
+                            if let Ok(mut events) = callback_events.lock() {
+                                events.record(event);
+                            }
+                        },
+                        Config::default().with_follow_symlinks(false),
+                    )
+                    .and_then(|mut watcher| {
+                        watcher.watch(&path, RecursiveMode::Recursive)?;
+                        Ok(watcher)
+                    });
+                    let _ = send.send(result);
+                });
+            if let Err(error) = spawned {
+                events
+                    .lock()
+                    .expect("new watcher state")
+                    .record(Err(notify::Error::io(error)));
             }
+            Some(receive)
+        } else {
+            None
         };
         Self {
             root: root.to_owned(),
-            _watcher: watcher,
+            _watcher: None,
+            starting,
             events,
             sources: HashMap::new(),
             skipped: HashMap::new(),
@@ -351,6 +352,30 @@ impl WorkspaceWatch {
             let root = self.root.clone();
             *self = Self::new(&root);
         }
+        if let Some(receiver) = &self.starting {
+            use std::sync::mpsc::TryRecvError;
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                result => {
+                    self.starting = None;
+                    // Establish a fresh baseline after registration. Files may
+                    // have changed between the first scan and the first event.
+                    self.last_full = None;
+                    match result {
+                        Ok(Ok(watcher)) => self._watcher = Some(watcher),
+                        failed => {
+                            let error = match failed {
+                                Ok(Err(error)) => error,
+                                _ => notify::Error::generic("Watcher registration stopped"),
+                            };
+                            if let Ok(mut events) = self.events.lock() {
+                                events.record(Err(error));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Drain before work, never after it. Events arriving during capture or
         // index construction remain pending for the next query.
         let Events {
@@ -369,6 +394,8 @@ impl WorkspaceWatch {
             "watcher-error"
         } else if !self.local {
             "unsupported-filesystem"
+        } else if self.starting.is_some() {
+            "watcher-starting"
         } else if self.last_full.is_none() {
             "startup"
         } else if requested_full {
@@ -625,11 +652,35 @@ mod tests {
         // A deterministic backend substitute lets us inject faults and omit
         // events independently of the host's native event delivery timing.
         watcher._watcher = None;
+        watcher.starting = None;
         watcher.events = Arc::new(Mutex::new(Events::default()));
         // Event-policy tests use a deterministic trusted-backend substitute;
         // separate filesystem-selection tests cover unsupported host behavior.
         watcher.local = true;
         (root, watcher)
+    }
+
+    #[test]
+    fn edits_are_visible_during_registration_and_on_handoff() {
+        let (root, mut watcher) = fixture();
+        let (send, recv) = std::sync::mpsc::channel();
+        watcher.starting = Some(recv);
+        assert_eq!(
+            watcher.capture().unwrap().validation_reason,
+            "watcher-starting"
+        );
+        let path = root.path().join("source.rs");
+        std::fs::write(&path, "fn during() {}\n").unwrap();
+        let pending = watcher.capture().unwrap();
+        assert_eq!(pending.reused_contents, 0);
+        assert!(pending.sources[0].text.contains("fn during"));
+        let backend = RecommendedWatcher::new(|_| {}, Config::default()).unwrap();
+        send.send(Ok(backend)).unwrap();
+        std::fs::write(&path, "fn latest() {}\n").unwrap();
+        let handoff = watcher.capture().unwrap();
+        assert_eq!(handoff.validation_reason, "startup");
+        assert_eq!(handoff.reused_contents, 0);
+        assert!(handoff.sources[0].text.contains("fn latest"));
     }
 
     #[test]

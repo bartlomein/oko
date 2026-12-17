@@ -2,11 +2,20 @@
 //!
 //! Declaration detection is deliberately lexical. Related definitions require
 //! compatible source evidence; unknown qualification or ambiguity is omitted.
+mod comment_support;
+mod completion;
+mod definition_support;
+mod helpers;
 mod related;
+mod selective;
+mod selective_python;
+mod value_support;
 use crate::navigation::{NavigationIndex, Relation};
 use crate::search::{Chunk, FUNCTION_CHUNK_LINES, import_lines, tokenize};
 use crate::stemmer::stemmer;
+pub use helpers::PossibleHelper;
 use regex::Regex;
+pub use selective::select_lookup_candidates;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -62,6 +71,11 @@ pub struct ContextPacket {
     /// included excerpt merely being partial.
     #[serde(skip)]
     pub omitted: bool,
+    /// The matches `fit_to_budget` dropped whole, as it left them, each with
+    /// the place it held before any was dropped: a prompt's answer shows
+    /// again those that fit after all (`put_back`).
+    #[serde(skip)]
+    dropped: Vec<(usize, ContextMatch)>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +102,13 @@ pub struct ContextMatch {
     /// before any match is dropped to fit the budget.
     #[serde(skip)]
     compact: Option<SourceExcerpt>,
+    /// The ranked chunks this excerpt came from, best first: a prompt's
+    /// answer with room to spare shows more of them (`ContextPacket::grow`).
+    #[serde(skip)]
+    sources: Vec<Chunk>,
+    /// The file's last line, when the snapshot holds every line of the file.
+    #[serde(skip)]
+    file_end: Option<usize>,
     /// Sent whole in an earlier answer of this session: rendered as a
     /// citable one-line stub instead of the source.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -106,6 +127,9 @@ pub struct RelatedDefinition {
     /// For a caller, the definition in the primary results that it refers to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<SourceLocation>,
+    /// Exact call lines for possible helpers, retained across fitting only.
+    #[serde(skip)]
+    anchor_proof: Vec<(SourceLocation, String)>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1232,6 +1256,32 @@ impl SourceExcerpt {
         self.end_line + 1 - self.start_line
     }
 
+    /// Whether the excerpt's text holds line `number` of `path`.
+    fn shows(&self, path: &str, number: usize) -> bool {
+        self.path == path
+            && (self.start_line..=self.end_line).contains(&number)
+            && !self
+                .omitted
+                .iter()
+                .any(|(from, to)| (*from..=*to).contains(&number))
+    }
+
+    fn shows_exact_line(&self, path: &str, number: usize, expected: &str) -> bool {
+        if !self.shows(path, number) {
+            return false;
+        }
+        let omitted_before = self
+            .omitted
+            .iter()
+            .filter(|(_, to)| *to < number)
+            .map(|(from, to)| to - from + 1)
+            .sum::<usize>();
+        (number - self.start_line)
+            .checked_sub(omitted_before)
+            .and_then(|offset| self.text.split('\n').nth(offset))
+            == Some(expected)
+    }
+
     /// An excerpt already sent whole in this session: its location, its first
     /// line (so it stays citable without the earlier answer) and how to get
     /// it again.
@@ -1333,6 +1383,43 @@ impl SourceExcerpt {
     }
 }
 impl ContextPacket {
+    /// Complete state for opt-in diagnostics, including evidence retained for
+    /// later growth/refill and the focus points ordinary responses omit.
+    /// This is deliberately separate from `Serialize`: agent-facing JSON and
+    /// byte-budget calculations keep their existing representation.
+    pub fn diagnostic_snapshot(&self) -> serde_json::Value {
+        let match_snapshot = |result: &ContextMatch| {
+            let mut value = serde_json::json!(result);
+            value["focusLine"] = serde_json::json!(result.excerpt.focus_line);
+            value["parts"] = serde_json::json!(result.parts);
+            value["compact"] = result
+                .compact
+                .as_ref()
+                .map_or(serde_json::Value::Null, |excerpt| {
+                    let mut value = serde_json::json!(excerpt);
+                    value["focusLine"] = serde_json::json!(excerpt.focus_line);
+                    value
+                });
+            value["sources"] = serde_json::json!(result.sources);
+            value["fileEnd"] = serde_json::json!(result.file_end);
+            value["seen"] = serde_json::json!(result.seen);
+            value
+        };
+        serde_json::json!({
+            "results": self.results.iter().map(&match_snapshot).collect::<Vec<_>>(),
+            "related": self.related.iter().map(|related| {
+                let mut value = serde_json::json!(related);
+                value["focusLine"] = serde_json::json!(related.excerpt.focus_line);
+                value
+            }).collect::<Vec<_>>(),
+            "truncated": self.truncated,
+            "omitted": self.omitted,
+            "dropped": self.dropped.iter().map(|(position, result)| {
+                serde_json::json!({"position": position, "match": match_snapshot(result)})
+            }).collect::<Vec<_>>(),
+        })
+    }
+
     /// Label each result with the questions it answers, from `tags_of` the
     /// excerpt (several when two questions led to the same code).
     /// Records which parts of a split prompt each match answers.
@@ -1383,6 +1470,7 @@ impl ContextPacket {
             let relation = match related.relation {
                 "resolved_definition" => "Definition",
                 "resolved_caller" => "Caller",
+                "possible_rust_helper" => "Possible helper (receiver unresolved)",
                 _ => "Possible definition",
             };
             let anchor = related.target.as_ref().map_or_else(
@@ -1499,6 +1587,12 @@ impl ContextPacket {
             related.referenced_from.retain(|source| {
                 self.results.iter().any(|result| {
                     result.excerpt.path == source.path
+                        && (related.relation != "possible_rust_helper"
+                            || (!result.seen
+                                && !related.anchor_proof.is_empty()
+                                && related.anchor_proof.iter().all(|(line, text)| {
+                                    result.excerpt.shows_exact_line(&line.path, line.line, text)
+                                })))
                         && (result.excerpt.start_line..=result.excerpt.end_line)
                             .contains(&source.line)
                 })
@@ -1542,7 +1636,19 @@ impl ContextPacket {
                     .rev()
                     .find(|&index| !self.answers_alone(index))
                     .unwrap_or(self.results.len() - 1);
-                self.results.remove(spare);
+                let place = self.place_of(spare);
+                let dropped = self.results.remove(spare);
+                self.dropped.push((place, dropped));
+                self.omitted = true;
+                self.prune_related();
+            } else if self
+                .related
+                .iter()
+                .any(|r| r.relation == "possible_rust_helper")
+                && self.results.first().is_some_and(|r| r.compact.is_some())
+            {
+                let primary = &mut self.results[0];
+                primary.excerpt = primary.compact.take().expect("checked above");
                 self.omitted = true;
                 self.prune_related();
             } else if self.related.pop().is_some() {
@@ -1550,13 +1656,268 @@ impl ContextPacket {
                 self.omitted = true;
             } else if let Some(primary) = self.results.first_mut() {
                 if !primary.excerpt.shrink() {
-                    self.results.pop();
+                    let place = self.place_of(0);
+                    self.dropped
+                        .extend(self.results.pop().map(|dropped| (place, dropped)));
                     self.omitted = true;
                 }
             } else {
                 break;
             }
         }
+    }
+
+    /// The place the match now at `index` held before any was dropped.
+    fn place_of(&self, index: usize) -> usize {
+        let mut gone: Vec<usize> = self.dropped.iter().map(|(place, _)| *place).collect();
+        gone.sort_unstable();
+        gone.into_iter()
+            .fold(index, |place, gone| place + usize::from(gone <= place))
+    }
+
+    /// Marks the dropped matches whose excerpt `sent` says an earlier answer
+    /// showed, as the caller marks the shown ones: put back, such a match is
+    /// a stub like them. Returns how many.
+    pub fn mark_dropped_seen(&mut self, sent: impl Fn(&SourceExcerpt) -> bool) -> usize {
+        let mut marked = 0;
+        for (_, dropped) in &mut self.dropped {
+            if sent(&dropped.excerpt) {
+                dropped.seen = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// The places of the dropped matches the ranker accepted, in the order
+    /// they were merged. A runner-up was rated below the cutoff and a pin is
+    /// a name match, not the ranker's choice: neither is put back.
+    pub fn dropped_picks(&self) -> Vec<usize> {
+        let mut places: Vec<usize> = self
+            .dropped
+            .iter()
+            .filter(|(_, dropped)| !dropped.lower_confidence && !dropped.exact_name)
+            .map(|(place, _)| *place)
+            .collect();
+        places.sort_unstable();
+        places
+    }
+
+    /// Whether the dropped match of `place` would come back as a stub, three
+    /// lines that show none of its code: an earlier answer sent it.
+    pub fn dropped_as_stub(&self, place: usize) -> bool {
+        self.dropped
+            .iter()
+            .any(|(held, dropped)| *held == place && dropped.seen)
+    }
+
+    /// Shows the dropped match of `place` again: as the fit left it (its
+    /// focused window, if it was narrowed before it went), where it stood
+    /// among the matches shown. False, and nothing changes, when no match of
+    /// that place is dropped, or when an excerpt that grew since (`grow`) now
+    /// holds some of its lines: no line is shown twice.
+    pub fn put_back(&mut self, place: usize) -> bool {
+        let Some(index) = self.dropped.iter().position(|(held, _)| *held == place) else {
+            return false;
+        };
+        let excerpt = &self.dropped[index].1.excerpt;
+        if self
+            .results
+            .iter()
+            .any(|shown| overlaps(&shown.excerpt, excerpt))
+        {
+            return false;
+        }
+        let (_, back) = self.dropped.remove(index);
+        let still_gone = self
+            .dropped
+            .iter()
+            .filter(|(held, _)| *held < place)
+            .count();
+        self.results.insert(place - still_gone, back);
+        true
+    }
+
+    /// The lines the match at `index` does not show of its `source`-th ranked
+    /// chunk, in the order to add them: outward from the excerpt, two below
+    /// for one above as `excerpt` grows a window; for an abridged definition,
+    /// its omitted lines from the top. A line another match shows is left to
+    /// it and ends a plain excerpt's growth on that side. `None` when the
+    /// match came from no such chunk.
+    pub fn spare_lines(&self, index: usize, source: usize) -> Option<Vec<(usize, String)>> {
+        let result = self.results.get(index)?;
+        let chunk = result.sources.get(source)?;
+        let excerpt = &result.excerpt;
+        let mut lines = Vec::new();
+        let omitted: usize = excerpt.omitted.iter().map(|(from, to)| to + 1 - from).sum();
+        // A stub shows no source, and text that is not one line per line
+        // number cannot be added to.
+        if result.seen
+            || chunk.path != excerpt.path
+            || excerpt.text.split('\n').count() + omitted != excerpt.lines()
+        {
+            return Some(lines);
+        }
+        let elsewhere = |number: usize| {
+            self.results.iter().enumerate().any(|(other, result)| {
+                other != index && !result.seen && result.excerpt.shows(&chunk.path, number)
+            })
+        };
+        let line = |number: usize| {
+            let text = chunk.text.split('\n').nth(number - chunk.start_line)?;
+            Some((number, text.to_owned()))
+        };
+        if omitted > 0 {
+            let inside =
+                chunk.start_line.max(excerpt.start_line)..=chunk.end_line.min(excerpt.end_line);
+            lines.extend(
+                inside
+                    .filter(|&number| {
+                        !excerpt.shows(&chunk.path, number)
+                            && !elsewhere(number)
+                            && !self
+                                .related
+                                .iter()
+                                .any(|related| related.excerpt.shows(&chunk.path, number))
+                    })
+                    .filter_map(line),
+            );
+            return Some(lines);
+        }
+        // Chunks tile a file: one that does not touch the excerpt would leave
+        // a gap between them.
+        if chunk.start_line > excerpt.end_line + 1 || chunk.end_line + 1 < excerpt.start_line {
+            return Some(lines);
+        }
+        // One side's lines, nearest first, in steps of a line. A related
+        // definition in the way is one step, all of it: `grow` then drops it
+        // as shown twice. One the chunk does not hold whole ends the side.
+        let side = |numbers: &mut dyn Iterator<Item = usize>, last: fn(&SourceExcerpt) -> usize| {
+            let mut steps: Vec<Vec<usize>> = Vec::new();
+            let mut crossing = Vec::new();
+            for number in numbers {
+                if elsewhere(number) {
+                    break;
+                }
+                let related = self
+                    .related
+                    .iter()
+                    .map(|related| &related.excerpt)
+                    .find(|related| related.shows(&chunk.path, number));
+                match related {
+                    Some(related)
+                        if related.start_line < chunk.start_line
+                            || related.end_line > chunk.end_line =>
+                    {
+                        break;
+                    }
+                    Some(related) => {
+                        crossing.push(number);
+                        if number == last(related) {
+                            steps.push(std::mem::take(&mut crossing));
+                        }
+                    }
+                    None => steps.push(vec![number]),
+                }
+            }
+            steps.into_iter()
+        };
+        let mut below = side(&mut (excerpt.end_line + 1..=chunk.end_line), |related| {
+            related.end_line
+        });
+        let mut above = side(
+            &mut (chunk.start_line..excerpt.start_line).rev(),
+            |related| related.start_line,
+        );
+        let (mut next_below, mut next_above) = (below.next(), above.next());
+        let mut turn = 0;
+        loop {
+            let take_below = next_below.is_some() && (turn % 3 != 2 || next_above.is_none());
+            let next = if take_below {
+                &mut next_below
+            } else {
+                &mut next_above
+            };
+            let Some(step) = next.take() else {
+                break;
+            };
+            *next = if take_below {
+                below.next()
+            } else {
+                above.next()
+            };
+            lines.extend(step.into_iter().filter_map(line));
+            turn += 1;
+        }
+        Some(lines)
+    }
+
+    /// Adds `lines` (a start of `spare_lines`) to the match at `index`. A
+    /// plain excerpt that grew is no longer one definition from its first
+    /// line to its last, so it stops claiming to be; an abridged definition
+    /// keeps its claim and omits less. A related definition the excerpt now
+    /// holds whole is dropped. False while it holds one in part: those lines
+    /// are then shown twice, which adding further lines can resolve.
+    pub fn grow(&mut self, index: usize, lines: &[(usize, String)]) -> bool {
+        let Self {
+            results,
+            related,
+            truncated,
+            ..
+        } = self;
+        let Some(result) = results.get_mut(index) else {
+            return true;
+        };
+        let excerpt = &mut result.excerpt;
+        if !lines.is_empty() {
+            let abridged = !excerpt.omitted.is_empty();
+            let mut kept: BTreeMap<usize, &str> = (excerpt.start_line..=excerpt.end_line)
+                .filter(|number| {
+                    !excerpt
+                        .omitted
+                        .iter()
+                        .any(|(from, to)| (*from..=*to).contains(number))
+                })
+                .zip(excerpt.text.split('\n'))
+                .collect();
+            for (number, line) in lines {
+                kept.entry(*number).or_insert(line.as_str());
+            }
+            let numbers: Vec<usize> = kept.keys().copied().collect();
+            let text = kept.into_values().collect::<Vec<_>>().join("\n");
+            excerpt.text = text;
+            excerpt.start_line = numbers[0];
+            excerpt.end_line = numbers[numbers.len() - 1];
+            excerpt.omitted = numbers
+                .windows(2)
+                .filter(|pair| pair[1] > pair[0] + 1)
+                .map(|pair| (pair[0] + 1, pair[1] - 1))
+                .collect();
+            if abridged {
+                excerpt.outline &= !excerpt.omitted.is_empty();
+            } else {
+                excerpt.whole_file = excerpt.omitted.is_empty()
+                    && excerpt.start_line == 1
+                    && result.file_end == Some(excerpt.end_line);
+                excerpt.truncated = !excerpt.whole_file;
+                excerpt.definition_complete = false;
+                excerpt.definitions = 0;
+                *truncated |= excerpt.truncated;
+            }
+        }
+        let excerpt = &results[index].excerpt;
+        let held = |related: &RelatedDefinition| {
+            let (path, lines) = (
+                &related.excerpt.path,
+                related.excerpt.start_line..=related.excerpt.end_line,
+            );
+            (
+                lines.clone().all(|number| excerpt.shows(path, number)),
+                lines.clone().any(|number| excerpt.shows(path, number)),
+            )
+        };
+        related.retain(|related| !held(related).0);
+        !related.iter().any(|related| held(related).1)
     }
 }
 
@@ -1669,6 +2030,7 @@ fn build_packet_limited(
         related: vec![],
         truncated: false,
         omitted: false,
+        dropped: vec![],
     };
     // Nothing accepted is an answer in itself; runners-up only accompany a
     // match. A pinned definition of a name the question used stands alone.
@@ -1744,6 +2106,18 @@ fn build_packet_limited(
             section_focus(chunk, snapshot, &asked, focus).unwrap_or(focus)
         };
         let primary = packet.results.is_empty();
+        // Only a chunk the ranker accepted is worth showing more of: a pin is
+        // its own definition and a runner-up was rated below the cutoff.
+        let sources = if lower_confidence || exact_name {
+            Vec::new()
+        } else {
+            vec![chunk.clone()]
+        };
+        let file_end = snapshot
+            .lines
+            .last_key_value()
+            .map(|(last, _)| *last)
+            .filter(|last| snapshot.lines.len() == *last);
         // A runner-up earns a focused window, not a long implementation.
         let whole = if lower_confidence {
             EXCERPT_LINES
@@ -1807,6 +2181,8 @@ fn build_packet_limited(
                 tag: None,
                 parts: Vec::new(),
                 compact,
+                sources,
+                file_end,
                 seen: false,
             });
             continue;
@@ -1826,7 +2202,7 @@ fn build_packet_limited(
         } else {
             (EXCERPT_LINES, false)
         };
-        let Some(context) = excerpt(
+        let Some(mut context) = excerpt(
             &chunk.path,
             snapshot,
             focus,
@@ -1837,6 +2213,25 @@ fn build_packet_limited(
         ) else {
             continue;
         };
+        // Keeping the primary ranked interval must not discard the focus
+        // window it would receive in second place. Preserve both, bounded by
+        // contiguous source and the existing implementation/response caps.
+        // Exact-name pins retain their separate definition-only semantics.
+        if primary
+            && preserve_range
+            && !exact_name
+            && let Some(window) = excerpt(
+                &chunk.path,
+                snapshot,
+                focus,
+                (chunk.start_line, chunk.end_line),
+                EXCERPT_LINES,
+                false,
+                &asked,
+            )
+        {
+            context.widen(&window, snapshot);
+        }
         if let Some(shown) = packet
             .results
             .iter_mut()
@@ -1847,6 +2242,7 @@ fn build_packet_limited(
             // went missing beside its `decode` while a weaker match took the slot.
             if !lower_confidence {
                 shown.excerpt.widen(&context, snapshot);
+                shown.sources.extend(sources);
             }
             continue;
         }
@@ -1874,6 +2270,8 @@ fn build_packet_limited(
             tag: None,
             parts: Vec::new(),
             compact,
+            sources,
+            file_end,
             seen: false,
         });
     }
@@ -2015,6 +2413,7 @@ fn build_packet_limited(
                 candidate_count: 1,
                 referenced_from: sources,
                 target: None,
+                anchor_proof: vec![],
             });
         }
         if packet.related.len() == RELATED_LIMIT {
@@ -2144,6 +2543,7 @@ fn attach_navigation(
                     path: candidate.target_path,
                     line: candidate.target_line,
                 }),
+                anchor_proof: vec![],
             });
         }
     }
@@ -2157,6 +2557,146 @@ mod tests {
     fn packet(path: &str, source: &str, question: &str) -> ContextPacket {
         let corpus = chunk_text(path, source);
         build_packet(&corpus, &[(corpus[0].clone(), 0.9)], question)
+    }
+    #[test]
+    fn promoting_ranked_chunk_preserves_callback_focus_window() {
+        let source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/converter/converter.js"
+        ))
+        .replace("\r\n", "\n");
+        let lines: Vec<_> = source.lines().collect();
+        let chunk = |a: usize, b: usize| Chunk {
+            path: "tools/converter.js".into(),
+            start_line: a,
+            end_line: b,
+            text: lines[a - 1..b].join("\n"),
+            lexical_score: 0.0,
+        };
+        let unrelated = Chunk {
+            path: "other.js".into(),
+            start_line: 1,
+            end_line: 1,
+            text: "const other = 42;".into(),
+            lexical_score: 0.0,
+        };
+        let corpus = vec![
+            chunk(1, 52),
+            chunk(53, 118),
+            chunk(119, lines.len()),
+            unrelated.clone(),
+        ];
+        let mut preparer = crate::navigation::NavigationPreparer::default();
+        let facts = preparer.prepare("tools/converter.js", &source);
+        let nav = NavigationIndex::new([("tools/converter.js", &facts)]);
+        let question = "Looking at the mp-alipay package, the triggerEvent calls from our components have turned into guarded props.onXxx callbacks. I want to tweak how that conversion works but can't find it. Where does the build rewrite those calls?";
+        for winners in [
+            vec![(chunk(53, 118), 0.99), (unrelated.clone(), 0.98)],
+            vec![(unrelated.clone(), 0.99), (chunk(53, 118), 0.98)],
+        ] {
+            let packet = build_packet_with_navigation(&corpus, &winners, question, &nav);
+            let shown = &packet
+                .results
+                .iter()
+                .find(|r| r.excerpt.path == "tools/converter.js")
+                .unwrap()
+                .excerpt;
+            assert!(
+                shown.start_line <= 117 && shown.end_line >= 121,
+                "{}-{}",
+                shown.start_line,
+                shown.end_line
+            );
+            assert!(shown.text.contains("return `${method}&&${method}(`"));
+            assert_eq!(
+                shown.text,
+                lines[shown.start_line - 1..shown.end_line].join("\n")
+            );
+            // Expansion is bounded; it does not swallow the remaining file.
+            assert!(
+                shown.end_line <= 130,
+                "{}-{}",
+                shown.start_line,
+                shown.end_line
+            );
+            assert!(shown.lines() <= PRIMARY_IMPLEMENTATION_LINES);
+            let mut fitted = packet.clone();
+            fitted.fit_to_budget(3000);
+            assert!(serde_json::to_vec(&fitted).unwrap().len() <= 3000);
+            if winners[0].0.path == "tools/converter.js" {
+                assert!(
+                    fitted
+                        .results
+                        .iter()
+                        .any(|r| r.excerpt.shows("tools/converter.js", 117))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn promoting_complete_function_does_not_pull_unrelated_neighbor() {
+        let source =
+            "function wanted() {\n  return 7;\n}\n\nfunction unrelated() {\n  return 99;\n}";
+        let corpus = chunk_text("functions.js", source);
+        let mut preparer = crate::navigation::NavigationPreparer::default();
+        let facts = preparer.prepare("functions.js", source);
+        let nav = NavigationIndex::new([("functions.js", &facts)]);
+        let packet =
+            build_packet_with_navigation(&corpus, &[(corpus[0].clone(), 0.99)], "wanted", &nav);
+        let shown = &packet.results[0].excerpt;
+        assert!(shown.text.contains("return 7"));
+        assert!(!shown.text.contains("return 99"));
+        assert!(shown.definition_complete);
+    }
+
+    #[test]
+    fn diagnostic_snapshot_retains_private_fitting_state_without_changing_response() {
+        let mut packet = packet("worker.rs", "fn work() {\n    perform();\n}\n", "work");
+        let result = &mut packet.results[0];
+        result.excerpt.focus_line = 2;
+        result.parts = vec![0, 2];
+        result.compact = Some(result.excerpt.clone());
+        result.file_end = Some(3);
+        result.seen = true;
+        let sources = result.sources.clone();
+        packet.dropped = vec![(4, result.clone())];
+        packet.omitted = true;
+        packet.related.push(RelatedDefinition {
+            excerpt: result.excerpt.clone(),
+            relation: "resolved_definition",
+            ambiguous: false,
+            candidate_count: 1,
+            referenced_from: vec![SourceLocation {
+                path: "worker.rs".into(),
+                line: 2,
+            }],
+            target: None,
+            anchor_proof: vec![],
+        });
+        let response_before = serde_json::to_value(&packet).unwrap();
+        let text_before = packet.render_text();
+        let snapshot = packet.diagnostic_snapshot();
+        assert_eq!(snapshot["results"][0]["focusLine"], 2);
+        assert_eq!(snapshot["results"][0]["parts"], serde_json::json!([0, 2]));
+        assert_eq!(snapshot["results"][0]["compact"]["focusLine"], 2);
+        assert_eq!(
+            snapshot["results"][0]["sources"],
+            serde_json::json!(sources)
+        );
+        assert_eq!(snapshot["results"][0]["fileEnd"], 3);
+        assert_eq!(snapshot["results"][0]["seen"], true);
+        assert_eq!(snapshot["dropped"][0]["position"], 4);
+        assert_eq!(snapshot["dropped"][0]["match"], snapshot["results"][0]);
+        assert_eq!(snapshot["related"][0]["focusLine"], 2);
+        assert_eq!(snapshot["omitted"], true);
+        assert!(response_before.get("dropped").is_none());
+        assert!(response_before.get("omitted").is_none());
+        for key in ["focusLine", "parts", "compact", "sources", "fileEnd"] {
+            assert!(response_before["results"][0].get(key).is_none());
+        }
+        assert_eq!(serde_json::to_value(&packet).unwrap(), response_before);
+        assert_eq!(packet.render_text(), text_before);
     }
     #[test]
     fn expands_with_exact_source_lines_and_deduplicates_overlapping_winners() {
@@ -2667,6 +3207,372 @@ mod tests {
         assert_eq!(abridged.omitted, [(22, 290)]);
         assert_eq!(steps, 99);
         assert!(abridged.definition_complete);
+    }
+
+    /// Four short definitions, as one ranked section holds them.
+    const SECTION: &str = "fn load_map() {\n    draw_clouds();\n}\n\nfn refresh_token() {\n    renew_session();\n}\n\nfn paint_sky() {\n    mix_blue();\n}\n\nfn close_door() {\n    turn_key();\n}\n";
+
+    fn section(corpus: &[Chunk], source: &str) -> Chunk {
+        Chunk {
+            start_line: 1,
+            end_line: source.lines().count(),
+            text: source.trim_end().to_owned(),
+            ..corpus[0].clone()
+        }
+    }
+
+    #[test]
+    fn a_match_can_grow_into_the_rest_of_its_ranked_chunk() {
+        let lines: Vec<&str> = SECTION.lines().collect();
+        let corpus = chunk_text("lib.rs", SECTION);
+        let mut packet = build_packet(
+            &corpus,
+            &[(section(&corpus, SECTION), 0.9)],
+            "refresh token",
+        );
+        let excerpt = &packet.results[0].excerpt;
+        assert_eq!((excerpt.start_line, excerpt.end_line), (5, 7));
+        assert!(excerpt.definition_complete);
+        // Outward from the excerpt, two lines below for each line above.
+        let spare = packet.spare_lines(0, 0).unwrap();
+        let order: Vec<usize> = spare.iter().map(|(number, _)| *number).collect();
+        assert_eq!(order, [8, 9, 4, 10, 11, 3, 12, 13, 2, 14, 15, 1]);
+        assert!(spare.iter().all(|(number, text)| text == lines[number - 1]));
+        assert!(packet.spare_lines(0, 1).is_none() && packet.spare_lines(1, 0).is_none());
+
+        // Part of the chunk: exact lines, no longer called one definition.
+        let mut part = packet.clone();
+        assert!(part.grow(0, &spare[..3]));
+        let excerpt = &part.results[0].excerpt;
+        assert_eq!((excerpt.start_line, excerpt.end_line), (4, 9));
+        assert_eq!(excerpt.text, lines[3..9].join("\n"));
+        assert!(excerpt.truncated && !excerpt.definition_complete && !excerpt.whole_file);
+        assert!(excerpt.omitted.is_empty() && excerpt.definitions == 0);
+        assert!(part.truncated);
+        let text = part.render_text();
+        assert!(
+            text.starts_with("lib.rs:4-9 (partial excerpt)\n```\n4\t\n5\tfn refresh_token() {\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("9\tfn paint_sky() {\n```\n"), "{text}");
+        // What is left continues from the grown excerpt.
+        let rest: Vec<usize> = part
+            .spare_lines(0, 0)
+            .unwrap()
+            .iter()
+            .map(|(number, _)| *number)
+            .collect();
+        assert_eq!(rest, [10, 11, 3, 12, 13, 2, 14, 15, 1]);
+
+        // All of it: here the whole file, and said so.
+        assert!(packet.grow(0, &spare));
+        let excerpt = &packet.results[0].excerpt;
+        assert_eq!((excerpt.start_line, excerpt.end_line), (1, 15));
+        assert_eq!(excerpt.text, lines.join("\n"));
+        assert!(excerpt.whole_file && !excerpt.truncated && !excerpt.definition_complete);
+        assert!(
+            packet
+                .render_text()
+                .starts_with("lib.rs:1-15 (whole file)\n")
+        );
+        assert!(packet.spare_lines(0, 0).unwrap().is_empty());
+        // Adding nothing changes nothing.
+        let before = serde_json::to_string(&part).unwrap();
+        assert!(part.grow(0, &[]));
+        assert_eq!(serde_json::to_string(&part).unwrap(), before);
+    }
+
+    #[test]
+    fn growing_leaves_other_matches_their_lines_and_takes_in_a_related_definition_whole() {
+        // A second match further down the same chunk keeps its own lines.
+        let corpus = chunk_text("lib.rs", SECTION);
+        let door = corpus
+            .iter()
+            .find(|chunk| chunk.text.contains("close_door"))
+            .unwrap()
+            .clone();
+        let packet = build_packet(
+            &corpus,
+            &[(section(&corpus, SECTION), 0.9), (door, 0.8)],
+            "refresh token",
+        );
+        let shown: Vec<(usize, usize)> = packet
+            .results
+            .iter()
+            .map(|r| (r.excerpt.start_line, r.excerpt.end_line))
+            .collect();
+        assert_eq!(shown, [(5, 7), (13, 15)]);
+        let order: Vec<usize> = packet
+            .spare_lines(0, 0)
+            .unwrap()
+            .iter()
+            .map(|(number, _)| *number)
+            .collect();
+        assert_eq!(order, [8, 9, 4, 10, 11, 3, 12, 2, 1]);
+
+        // The definition the match calls sits above it in the same chunk.
+        let source = "fn renew_session() {\n    stamp();\n}\n\nfn refresh_token() {\n    renew_session();\n}\n";
+        let corpus = chunk_text("lib.rs", source);
+        let packet = build_packet(&corpus, &[(section(&corpus, source), 0.9)], "refresh token");
+        let related: Vec<(usize, usize)> = packet
+            .related
+            .iter()
+            .map(|r| (r.excerpt.start_line, r.excerpt.end_line))
+            .collect();
+        assert_eq!(related, [(1, 3)]);
+        let spare = packet.spare_lines(0, 0).unwrap();
+        let order: Vec<usize> = spare.iter().map(|(number, _)| *number).collect();
+        assert_eq!(order, [4, 3, 2, 1]);
+        // Short of it: nothing repeated.
+        let mut grown = packet.clone();
+        assert!(grown.grow(0, &spare[..1]));
+        assert_eq!(grown.related.len(), 1);
+        // Part of it: its lines would be shown twice.
+        let mut grown = packet.clone();
+        assert!(!grown.grow(0, &spare[..2]));
+        assert_eq!(grown.related.len(), 1);
+        // All of it: shown once, in the excerpt.
+        let mut grown = packet.clone();
+        assert!(grown.grow(0, &spare));
+        assert!(grown.related.is_empty());
+        let text = grown.render_text();
+        assert!(text.starts_with("lib.rs:1-7 (whole file)\n"), "{text}");
+        assert_eq!(text.matches("fn renew_session() {").count(), 1, "{text}");
+
+        // A chunk that holds only its last line stops short of it.
+        let lines: Vec<&str> = source.lines().collect();
+        let lower = Chunk {
+            start_line: 3,
+            end_line: 7,
+            text: lines[2..].join("\n"),
+            ..corpus[0].clone()
+        };
+        let packet = build_packet(&corpus, &[(lower, 0.9)], "refresh token");
+        assert_eq!(packet.related.len(), 1);
+        let order: Vec<usize> = packet
+            .spare_lines(0, 0)
+            .unwrap()
+            .iter()
+            .map(|(number, _)| *number)
+            .collect();
+        assert_eq!(order, [4]);
+    }
+
+    #[test]
+    fn an_abridged_definition_grows_by_omitting_less_of_a_ranked_chunk() {
+        let mut function = String::from("export function big(a: number) {\n");
+        for i in 0..297 {
+            function.push_str(&format!("  step{i}();\n"));
+        }
+        function.push_str("  return a;\n}\n");
+        let corpus = chunk_text("big.ts", &function);
+        let mut preparer = crate::navigation::NavigationPreparer::default();
+        let navigation = NavigationIndex::new_shared([(
+            "big.ts",
+            std::sync::Arc::new(preparer.prepare("big.ts", &function)),
+        )]);
+        // The second ranked chunk lies in the body the abridged excerpt omits.
+        let mut packet = build_packet_with_navigation(
+            &corpus,
+            &[(corpus[0].clone(), 0.9), (corpus[1].clone(), 0.8)],
+            "big step",
+            &navigation,
+        );
+        assert_eq!(packet.results.len(), 1);
+        assert_eq!(packet.results[0].excerpt.omitted, [(121, 290)]);
+        assert!(packet.spare_lines(0, 0).unwrap().is_empty());
+        let spare = packet.spare_lines(0, 1).unwrap();
+        assert_eq!((spare[0].0, spare.len()), (121, corpus[1].end_line - 120));
+        assert!(packet.grow(0, &spare[..10]));
+        let excerpt = &packet.results[0].excerpt;
+        assert_eq!((excerpt.start_line, excerpt.end_line), (1, 300));
+        assert_eq!(excerpt.omitted, [(131, 290)]);
+        assert!(excerpt.definition_complete && !excerpt.truncated);
+        let text = packet.render_text();
+        assert!(
+            text.starts_with("big.ts:1-300 (complete definition, body abridged)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "130\t  step128();\n… 160 lines omitted (big.ts:131-290) …\n291\t  step289();\n"
+            ),
+            "{text}"
+        );
+        // The rest of that chunk, then nothing more to add from it.
+        let rest = packet.spare_lines(0, 1).unwrap();
+        assert!(packet.grow(0, &rest));
+        assert_eq!(packet.results[0].excerpt.omitted, [(236, 290)]);
+        assert!(packet.spare_lines(0, 1).unwrap().is_empty());
+    }
+
+    /// One file a name, each holding one function of `lines` steps.
+    fn one_function_files(files: &[(&str, usize)]) -> Vec<Chunk> {
+        files
+            .iter()
+            .flat_map(|(name, lines)| {
+                let steps: Vec<String> = (0..*lines)
+                    .map(|n| format!("    step_{name}_{n}();"))
+                    .collect();
+                let source = format!("fn {name}() {{\n{}\n}}\n", steps.join("\n"));
+                chunk_text(&format!("{name}.rs"), &source)
+            })
+            .collect()
+    }
+
+    fn shown_paths(packet: &ContextPacket) -> Vec<&str> {
+        packet
+            .results
+            .iter()
+            .map(|r| r.excerpt.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn matches_the_fit_dropped_come_back_where_they_stood() {
+        let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
+        let corpus = one_function_files(&names.map(|name| (name, 30)));
+        let winners: Vec<(Chunk, f64)> = corpus.iter().map(|chunk| (chunk.clone(), 0.9)).collect();
+        let mut packet = build_packet_limited(&corpus, &winners, &[], &[], "steps", None, 5);
+        assert_eq!(packet.results.len(), 5);
+        assert!(packet.dropped_picks().is_empty() && !packet.put_back(1));
+        let built = serde_json::to_value(&packet.results).unwrap();
+        // `delta` is a part's best match, so the fit keeps it and drops
+        // `epsilon`, `gamma` and `beta`, in that order.
+        packet.mark_parts(|excerpt| match excerpt.path.as_str() {
+            "delta.rs" => vec![1],
+            _ => Vec::new(),
+        });
+        packet.fit_to_budget(serde_json::to_vec(&packet).unwrap().len() / 2);
+        assert_eq!(shown_paths(&packet), ["alpha.rs", "delta.rs"]);
+        // Offered in the order they were merged, not the order they went.
+        assert_eq!(packet.dropped_picks(), [1, 2, 4]);
+        // Nothing the fit measures or the metrics record holds them.
+        assert!(
+            !serde_json::to_string(&packet)
+                .unwrap()
+                .contains("step_beta")
+        );
+
+        assert!(packet.put_back(2));
+        assert_eq!(shown_paths(&packet), ["alpha.rs", "gamma.rs", "delta.rs"]);
+        assert_eq!(packet.dropped_picks(), [1, 4]);
+        assert!(!packet.put_back(2) && !packet.put_back(3) && !packet.put_back(9));
+        assert!(packet.put_back(4));
+        assert_eq!(
+            shown_paths(&packet),
+            ["alpha.rs", "gamma.rs", "delta.rs", "epsilon.rs"]
+        );
+        assert!(packet.put_back(1));
+        assert!(packet.dropped_picks().is_empty());
+        // All back: the matches as they were built.
+        assert_eq!(serde_json::to_value(&packet.results).unwrap(), built);
+
+        // A second fit counts places from the first: `gamma` held place 2
+        // before `beta`, in front of it, went.
+        let mut packet = build_packet_limited(&corpus, &winners[..3], &[], &[], "steps", None, 3);
+        let three = serde_json::to_vec(&packet).unwrap().len();
+        packet.mark_parts(|excerpt| vec![usize::from(excerpt.path == "gamma.rs")]);
+        packet.fit_to_budget(three * 3 / 4);
+        assert_eq!(shown_paths(&packet), ["alpha.rs", "gamma.rs"]);
+        packet.fit_to_budget(three * 2 / 5);
+        assert_eq!(shown_paths(&packet), ["alpha.rs"]);
+        assert_eq!(packet.dropped_picks(), [1, 2]);
+        assert!(packet.put_back(2) && packet.put_back(1));
+        assert_eq!(shown_paths(&packet), ["alpha.rs", "beta.rs", "gamma.rs"]);
+    }
+
+    #[test]
+    fn a_narrowed_match_comes_back_narrowed_and_only_accepted_matches_are_offered() {
+        // A long lower-ranked definition is narrowed to its window before it
+        // is dropped: that window is what comes back.
+        let corpus = one_function_files(&[("probe", 100), ("validate", 100)]);
+        let first = |path: &str| corpus.iter().find(|c| c.path == path).unwrap().clone();
+        let winners = [(first("probe.rs"), 0.9), (first("validate.rs"), 0.8)];
+        let mut packet = build_packet(&corpus, &winners, "validate steps");
+        assert_eq!(packet.results[1].excerpt.lines(), 102);
+        packet.fit_to_budget(serde_json::to_vec(&packet).unwrap().len() * 3 / 5);
+        assert_eq!(shown_paths(&packet), ["probe.rs"]);
+        assert_eq!(packet.results[0].excerpt.lines(), 102);
+        assert!(packet.put_back(1));
+        let back = &packet.results[1].excerpt;
+        assert_eq!(back.lines(), EXCERPT_LINES);
+        assert!(back.truncated && !back.definition_complete);
+
+        // A pin is a name match and a runner-up was rated below the cutoff:
+        // dropped, neither is the ranker's pick.
+        let corpus = one_function_files(&[("alpha", 10), ("named", 10), ("maybe", 10)]);
+        let chunk = |path: &str| corpus.iter().find(|c| c.path == path).unwrap().clone();
+        let mut packet = build_packet_limited(
+            &corpus,
+            &[(chunk("alpha.rs"), 0.9)],
+            &[(chunk("named.rs"), 0.0)],
+            &[(chunk("maybe.rs"), 0.4)],
+            "steps",
+            None,
+            3,
+        );
+        assert_eq!(shown_paths(&packet), ["alpha.rs", "named.rs", "maybe.rs"]);
+        assert!(packet.results[1].exact_name && packet.results[2].lower_confidence);
+        packet.fit_to_budget(serde_json::to_vec(&packet).unwrap().len() * 2 / 5);
+        assert_eq!(shown_paths(&packet), ["alpha.rs"]);
+        assert!(packet.dropped_picks().is_empty());
+    }
+
+    #[test]
+    fn a_dropped_match_is_a_stub_when_sent_before_and_stays_out_when_its_lines_are_shown() {
+        // Sent in an earlier answer: marked like a shown match, and a stub
+        // once it is back.
+        let corpus = one_function_files(&[("alpha", 30), ("beta", 30)]);
+        let winners: Vec<(Chunk, f64)> = corpus.iter().map(|chunk| (chunk.clone(), 0.9)).collect();
+        let mut packet = build_packet(&corpus, &winners, "steps");
+        packet.fit_to_budget(serde_json::to_vec(&packet).unwrap().len() * 2 / 3);
+        assert_eq!(shown_paths(&packet), ["alpha.rs"]);
+        assert_eq!(
+            packet.mark_dropped_seen(|excerpt| excerpt.path == "alpha.rs"),
+            0
+        );
+        assert_eq!(
+            packet.mark_dropped_seen(|excerpt| excerpt.path == "beta.rs"),
+            1
+        );
+        assert!(packet.put_back(1));
+        assert!(packet.results[1].seen && !packet.results[0].seen);
+        assert!(
+            packet
+                .render_text()
+                .contains("beta.rs:1-32 (shown in an earlier answer)\n1\tfn beta() {\n"),
+            "{}",
+            packet.render_text()
+        );
+
+        // The first match grew over the dropped one's lines: no line twice.
+        let corpus = chunk_text("lib.rs", SECTION);
+        let door = corpus
+            .iter()
+            .find(|chunk| chunk.text.contains("close_door"))
+            .unwrap()
+            .clone();
+        let mut packet = build_packet(
+            &corpus,
+            &[(section(&corpus, SECTION), 0.9), (door, 0.8)],
+            "refresh token",
+        );
+        packet.fit_to_budget(serde_json::to_vec(&packet).unwrap().len() * 2 / 3);
+        assert_eq!(packet.results.len(), 1);
+        assert_eq!(packet.dropped_picks(), [1]);
+        let spare = packet.spare_lines(0, 0).unwrap();
+        // Lines 8-11: short of the dropped match at 13-15.
+        let mut near = packet.clone();
+        assert!(near.grow(0, &spare[..5]));
+        assert_eq!(near.results[0].excerpt.end_line, 11);
+        assert!(near.put_back(1));
+        assert_eq!(near.results[1].excerpt.start_line, 13);
+        // The whole chunk, 1-15.
+        assert!(packet.grow(0, &spare));
+        assert!(!packet.put_back(1));
+        assert_eq!(packet.results.len(), 1);
+        assert_eq!(packet.dropped_picks(), [1]);
     }
 
     #[test]
@@ -3193,6 +4099,7 @@ mod tests {
                 candidate_count: 1,
                 referenced_from: sources,
                 target: None,
+                anchor_proof: vec![],
             });
         }
         let mut expected = result.clone();
@@ -3211,6 +4118,7 @@ mod tests {
             related: vec![],
             truncated: true,
             omitted: true,
+            dropped: vec![],
         };
         let budget = serde_json::to_vec(&primary_only).unwrap().len();
         result.fit_to_budget(budget);

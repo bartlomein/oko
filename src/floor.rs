@@ -72,6 +72,10 @@ pub struct Floor {
     /// What the agent cannot see from the excerpts: other definitions of a
     /// pinned name, and common names that needed a hint.
     pub notes: Vec<String>,
+    /// Opt-in implementation pins appended after the original definitions.
+    /// Callers may reserve those result slots without changing other routes.
+    #[serde(skip)]
+    pub added_rust_impls: usize,
 }
 
 struct Patterns {
@@ -484,6 +488,301 @@ pub fn pins_for_names(names: &[String], navigation: &NavigationIndex, corpus: &[
         corpus,
         names.len().max(1),
     )
+}
+
+/// Explicit type lookup with a small amount of its implementation. Callers
+/// opt in; ordinary name lookup and question-derived floors stay unchanged.
+/// Rust ownership is established from syntax in the same file and module,
+/// never from a shared leaf name alone. Trait impls and unresolved owners are
+/// deliberately left to ordinary search.
+pub fn pins_for_names_with_rust_impls(
+    names: &[String],
+    navigation: &NavigationIndex,
+    corpus: &[Chunk],
+) -> Floor {
+    const MAX_IMPLS_PER_TYPE: usize = 2;
+    const MAX_IMPLS: usize = 4;
+    const MAX_IMPL_CHARS: usize = 12_000;
+
+    let mut result = pins_for_names(names, navigation, corpus);
+    let mut files = BTreeMap::new();
+    let mut added = Vec::new();
+    let mut chars = 0;
+    let mut examined_pins = 0;
+    let mut skipped: BTreeMap<&str, usize> = BTreeMap::new();
+    // Limit both file parsing and additions independently of the caller's
+    // number of explicit symbols. The declaration pins are never replaced.
+    for pin in result.pins.iter().take(MAX_IDENTIFIERS) {
+        if added.len() == MAX_IMPLS {
+            break;
+        }
+        examined_pins += 1;
+        if pin.kind != DefinitionKind::Type || !pin.path.ends_with(".rs") {
+            continue;
+        }
+        // The existing lookup may choose one of several same-named types.
+        // Do not turn that heuristic choice into an ownership assertion.
+        let definitions: Vec<_> = navigation
+            .lookup(&pin.name)
+            .iter()
+            .filter(|r| navigation.get(**r).kind == DefinitionKind::Type)
+            .collect();
+        if definitions.len() != 1 {
+            *skipped.entry("ambiguous_type").or_default() += 1;
+            continue;
+        }
+        let Some(file) = files
+            .entry(pin.path.as_str())
+            .or_insert_with(|| rust_file(corpus, &pin.path))
+            .as_ref()
+        else {
+            *skipped
+                .entry("source_unavailable_or_unparseable")
+                .or_default() += 1;
+            continue;
+        };
+        let Some(scope) = rust_type_scope(file.tree.root_node(), &file.text, pin, 0) else {
+            *skipped.entry("concrete_type_scope_unresolved").or_default() += 1;
+            continue;
+        };
+        let mut count = 0;
+        let mut cursor = scope.walk();
+        for item in scope.named_children(&mut cursor) {
+            if count == MAX_IMPLS_PER_TYPE || added.len() == MAX_IMPLS {
+                break;
+            }
+            if item.kind() != "impl_item" {
+                continue;
+            }
+            if item.child_by_field_name("trait").is_some() {
+                *skipped.entry("trait_impl").or_default() += 1;
+                continue;
+            }
+            let Some(mut owner) = item.child_by_field_name("type") else {
+                continue;
+            };
+            // `impl<T> Wrapper<T>` implements Wrapper, not its argument T.
+            // Only `self::Type` is resolvable without import/module analysis.
+            while owner.kind() == "generic_type" {
+                let Some(inner) = owner.child_by_field_name("type") else {
+                    break;
+                };
+                owner = inner;
+            }
+            let owns_type = match owner.kind() {
+                "type_identifier" => file.text[owner.byte_range()] == pin.name,
+                "scoped_type_identifier" => {
+                    owner
+                        .child_by_field_name("path")
+                        .is_some_and(|path| &file.text[path.byte_range()] == "self")
+                        && owner
+                            .child_by_field_name("name")
+                            .is_some_and(|name| file.text[name.byte_range()] == pin.name)
+                }
+                _ => false,
+            };
+            if !owns_type {
+                *skipped.entry("different_or_unresolved_owner").or_default() += 1;
+                continue;
+            }
+            let Some(first) = rust_outer_attributes(item) else {
+                *skipped.entry("multiline_attribute").or_default() += 1;
+                continue;
+            };
+            let start = first.start_position().row + 1;
+            let end = rust_end_line(item);
+            let declaration = item.start_position().row + 1;
+            // Match the unchanged renderer's attachment bound. Restrict the
+            // header to whole one-line attributes and line comments so no
+            // condition can disappear during its declaration expansion.
+            if declaration - start > 24
+                || file.lines.range(start..declaration).any(|(_, line)| {
+                    let line = line.trim();
+                    !(line.starts_with("#[") || line.starts_with("//"))
+                })
+            {
+                *skipped.entry("unpreservable_attribute_header").or_default() += 1;
+                continue;
+            }
+            let before = file.text[..first.start_byte()]
+                .rsplit('\n')
+                .next()
+                .unwrap_or("");
+            let after = file.text[item.end_byte()..]
+                .split('\n')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if end - start + 1 > search::FUNCTION_CHUNK_LINES
+                || !before.trim().is_empty()
+                || !(after.is_empty() || after.starts_with("//"))
+            {
+                *skipped.entry("span_too_large_or_shared_line").or_default() += 1;
+                continue;
+            }
+            let Some(definition) = navigation.definitions(&pin.path).iter().find(|d| {
+                d.complete
+                    && d.kind == DefinitionKind::Class
+                    && d.start_line == item.start_position().row + 1
+                    && d.end_line == end
+            }) else {
+                *skipped.entry("index_span_unresolved").or_default() += 1;
+                continue;
+            };
+            if result
+                .pins
+                .iter()
+                .chain(added.iter())
+                .any(|p: &Pin| p.path == pin.path && p.start_line <= start && p.end_line >= end)
+            {
+                *skipped.entry("already_pinned").or_default() += 1;
+                continue;
+            }
+            let Some(text) = span_text(&file.lines, start, end) else {
+                continue;
+            };
+            let length = text.chars().count();
+            if chars + length > MAX_IMPL_CHARS {
+                *skipped.entry("character_budget").or_default() += 1;
+                continue;
+            }
+            chars += length;
+            count += 1;
+            let mut implementation = Pin::new(definition, &pin.path, text);
+            // Outer attributes are siblings in the Rust grammar. Preserve
+            // them, especially cfg/cfg_attr, rather than implying the body
+            // applies unconditionally. Source line provenance stays exact.
+            implementation.start_line = start;
+            implementation.chunk.start_line = start;
+            added.push(implementation);
+        }
+    }
+    crate::diagnostics::event("floor.rust_impls", || {
+        serde_json::json!({
+            "baselinePins": result.pins.len(),
+        "examinedPins": examined_pins,
+        "examinedFiles": files.len(),
+        "parsedFiles": files.values().filter(|file| file.is_some()).count(),
+            "addedCharacters": chars,
+            "added": added,
+            "skipped": skipped,
+            "limits": {
+                "blocksPerType": MAX_IMPLS_PER_TYPE, "blocks": MAX_IMPLS,
+                "linesPerBlock": search::FUNCTION_CHUNK_LINES,
+                "characters": MAX_IMPL_CHARS, "examinedPins": MAX_IDENTIFIERS,
+            },
+        })
+    });
+    result.added_rust_impls = added.len();
+    result.pins.extend(added);
+    result
+}
+
+struct RustFile<'a> {
+    text: String,
+    tree: tree_sitter::Tree,
+    lines: BTreeMap<usize, &'a str>,
+}
+
+fn rust_file<'a>(corpus: &'a [Chunk], path: &str) -> Option<RustFile<'a>> {
+    let mut lines = BTreeMap::new();
+    for chunk in corpus.iter().filter(|c| c.path == path) {
+        for (line, text) in search::chunk_lines(chunk)? {
+            if lines
+                .insert(line, text)
+                .is_some_and(|previous| previous != text)
+            {
+                return None;
+            }
+        }
+    }
+    let last = *lines.last_key_value()?.0;
+    // Missing source lines could erase a module boundary and invent ownership.
+    // Bound allocation before reconstructing a potentially sparse snapshot.
+    if last != lines.len()
+        || lines.values().map(|line| line.len() + 1).sum::<usize>()
+            > crate::navigation::PARSED_FILE_BYTES
+    {
+        return None;
+    }
+    let text = span_text(&lines, 1, last)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
+    let started = std::time::Instant::now();
+    let mut cancel =
+        |_: &tree_sitter::ParseState| started.elapsed() > std::time::Duration::from_millis(50);
+    let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
+    let tree = parser.parse_with_options(
+        &mut read,
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut cancel)),
+    )?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    Some(RustFile { text, tree, lines })
+}
+
+fn rust_end_line(node: tree_sitter::Node<'_>) -> usize {
+    let end = node.end_position();
+    end.row + usize::from(end.column != 0)
+}
+
+fn rust_outer_attributes(mut item: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut previous = item.prev_named_sibling();
+    while let Some(node) = previous {
+        match node.kind() {
+            "attribute_item" => {
+                // The shared excerpt renderer preserves one-line attributes,
+                // but may omit a multiline attribute when expanding an impl.
+                // Abstain rather than hide the condition or alter all backends.
+                if rust_end_line(node) != node.start_position().row + 1 {
+                    return None;
+                }
+                item = node;
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = node.prev_named_sibling();
+    }
+    Some(item)
+}
+
+/// Locate the declaration's actual lexical module. Rust navigation currently
+/// indexes module members by leaf name, so its `qualified` field cannot prove
+/// that an impl in a sibling module belongs to this declaration.
+fn rust_type_scope<'a>(
+    scope: tree_sitter::Node<'a>,
+    text: &str,
+    pin: &Pin,
+    depth: usize,
+) -> Option<tree_sitter::Node<'a>> {
+    if depth >= 32 {
+        return None;
+    }
+    let mut cursor = scope.walk();
+    for item in scope.named_children(&mut cursor) {
+        if matches!(item.kind(), "struct_item" | "enum_item" | "union_item")
+            && item.start_position().row + 1 == pin.start_line
+            && rust_end_line(item) == pin.end_line
+            && item
+                .child_by_field_name("name")
+                .is_some_and(|name| text[name.byte_range()] == pin.name)
+        {
+            return Some(scope);
+        }
+        if item.kind() == "mod_item"
+            && let Some(found) = item
+                .child_by_field_name("body")
+                .and_then(|body| rust_type_scope(body, text, pin, depth + 1))
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn resolve(
@@ -980,6 +1279,231 @@ mod tests {
         // Methods inside the impls are still found by their qualified names.
         let floor_ = floor("Searcher.new constructor", &index, &chunks);
         assert_eq!(floor_.pins[0].qualified, "Searcher.new");
+    }
+
+    #[test]
+    fn explicit_rust_impls_keep_generic_ownership_and_original_lookup() {
+        let source = "pub struct CaptureBuffer<T> { value: T }\n\
+            impl<T> CaptureBuffer<T> {\n\
+                pub fn into_value(self) -> T { self.value }\n\
+            }\n\
+            impl<T: std::fmt::Debug> std::fmt::Debug for CaptureBuffer<T> {\n\
+                fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"{:?}\", self.value) }\n\
+            }\n\
+            struct T;\n\
+            struct OtherBuffer;\n\
+            impl OtherBuffer { fn unrelated() {} }\n";
+        let (chunks, index) = corpus(&[("src/buffer.rs", source)]);
+        let names = vec!["CaptureBuffer".to_owned()];
+        let ordinary = pins_for_names(&names, &index, &chunks);
+        let expanded = pins_for_names_with_rust_impls(&names, &index, &chunks);
+        assert_eq!(ordinary.pins.len(), 1);
+        assert_eq!(expanded.pins.len(), 2);
+        assert_eq!(expanded.pins[0].chunk, ordinary.pins[0].chunk);
+        assert!(expanded.pins[1].chunk.text.contains("into_value"));
+        assert!(!expanded.pins[1].chunk.text.contains("fmt("));
+        assert!(!expanded.pins[1].chunk.text.contains("unrelated"));
+        let argument = pins_for_names_with_rust_impls(&["T".into()], &index, &chunks);
+        assert_eq!(
+            argument.pins.len(),
+            1,
+            "a generic argument is not the owner"
+        );
+    }
+
+    #[test]
+    fn rust_impls_require_unambiguous_type_and_lexical_module() {
+        let ambiguous = "mod first {\n\
+            pub struct CaptureBuffer;\n\
+            impl CaptureBuffer { fn first() {} }\n\
+            }\n\
+            mod second {\n\
+            pub struct CaptureBuffer;\n\
+            impl CaptureBuffer { fn second() {} }\n\
+            }\n";
+        let names = vec!["CaptureBuffer".into()];
+        let (chunks, index) = corpus(&[("src/buffer.rs", ambiguous)]);
+        assert_eq!(
+            pins_for_names_with_rust_impls(&names, &index, &chunks)
+                .pins
+                .len(),
+            1
+        );
+
+        let scoped = "mod first {\n\
+            pub struct CaptureBuffer;\n\
+            impl self::CaptureBuffer { fn own_method() {} }\n\
+            }\n\
+            mod second {\n\
+            impl CaptureBuffer { fn sibling_method() {} }\n\
+            }\n\
+            impl first::CaptureBuffer { fn qualified_method() {} }\n";
+        let (chunks, index) = corpus(&[("src/buffer.rs", scoped)]);
+        let expanded = pins_for_names_with_rust_impls(&names, &index, &chunks);
+        assert_eq!(expanded.pins.len(), 2);
+        assert!(expanded.pins[1].chunk.text.contains("own_method"));
+        assert!(!expanded.pins[1].chunk.text.contains("sibling_method"));
+        assert!(!expanded.pins[1].chunk.text.contains("qualified_method"));
+    }
+
+    #[test]
+    fn rust_impls_preserve_conditions_and_deduplicate_explicit_names() {
+        let source = "struct CaptureBuffer;\n\
+            #[cfg(feature = \"capture\")]\n\
+            // The condition is part of this implementation's evidence.\n\
+            impl CaptureBuffer { fn collect_bytes() {} }\n";
+        let (chunks, index) = corpus(&[("src/buffer.rs", source)]);
+        let expanded = pins_for_names_with_rust_impls(
+            &["CaptureBuffer".into(), "CaptureBuffer".into()],
+            &index,
+            &chunks,
+        );
+        assert_eq!(expanded.pins.len(), 2);
+        assert_eq!(expanded.pins[1].start_line, 2);
+        assert!(expanded.pins[1].chunk.text.starts_with("#[cfg("));
+        assert_eq!(
+            search::chunk_lines(&expanded.pins[1].chunk)
+                .unwrap()
+                .count(),
+            3
+        );
+
+        let multiline = "struct CaptureBuffer;\n#[cfg(\n    feature = \"capture\"\n)]\nimpl CaptureBuffer { fn collect_bytes() {} }\n";
+        let (chunks, index) = corpus(&[("src/buffer.rs", multiline)]);
+        assert_eq!(
+            pins_for_names_with_rust_impls(&["CaptureBuffer".into()], &index, &chunks)
+                .pins
+                .len(),
+            1
+        );
+
+        for separator in ["\n".to_owned(), "// attached comment\n".repeat(24)] {
+            let detached = format!(
+                "struct CaptureBuffer;\n#[cfg(feature = \"capture\")]\n{separator}impl CaptureBuffer {{ fn collect_bytes() {{}} }}\n"
+            );
+            let (chunks, index) = corpus(&[("src/buffer.rs", &detached)]);
+            assert_eq!(
+                pins_for_names_with_rust_impls(&["CaptureBuffer".into()], &index, &chunks)
+                    .pins
+                    .len(),
+                1
+            );
+        }
+
+        let conditional_duplicates = "#[cfg(unix)]\nstruct CaptureBuffer;\n\
+            #[cfg(windows)]\nstruct CaptureBuffer;\n\
+            impl CaptureBuffer { fn collect_bytes() {} }\n";
+        let (chunks, index) = corpus(&[("src/buffer.rs", conditional_duplicates)]);
+        assert_eq!(
+            pins_for_names_with_rust_impls(&["CaptureBuffer".into()], &index, &chunks)
+                .pins
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rust_impls_abstain_for_aliases_traits_and_incomplete_source() {
+        let source = "struct CaptureBuffer;\n\n\
+            impl CaptureBuffer { fn collect_bytes() {} }\n\
+            type AliasBuffer = CaptureBuffer;\n\
+            trait CaptureTrait { fn collect_bytes(); }\n";
+        let (chunks, index) = corpus(&[("src/buffer.rs", source)]);
+        for name in ["AliasBuffer", "CaptureTrait"] {
+            assert_eq!(
+                pins_for_names_with_rust_impls(&[name.into()], &index, &chunks)
+                    .pins
+                    .len(),
+                1
+            );
+        }
+        let gapped = vec![
+            Chunk {
+                path: "src/buffer.rs".into(),
+                start_line: 1,
+                end_line: 1,
+                text: "struct CaptureBuffer;".into(),
+                lexical_score: 0.0,
+            },
+            Chunk {
+                path: "src/buffer.rs".into(),
+                start_line: 3,
+                end_line: 3,
+                text: "impl CaptureBuffer { fn collect_bytes() {} }".into(),
+                lexical_score: 0.0,
+            },
+        ];
+        assert_eq!(
+            pins_for_names_with_rust_impls(&["CaptureBuffer".into()], &index, &gapped)
+                .pins
+                .len(),
+            1
+        );
+        let mut conflicting = chunks.clone();
+        conflicting.push(Chunk {
+            path: "src/buffer.rs".into(),
+            start_line: 2,
+            end_line: 2,
+            text: "mod different {".into(),
+            lexical_score: 0.0,
+        });
+        assert_eq!(
+            pins_for_names_with_rust_impls(&["CaptureBuffer".into()], &index, &conflicting)
+                .pins
+                .len(),
+            1
+        );
+        let broken =
+            "struct CaptureBuffer;\nimpl CaptureBuffer { fn collect_bytes() {} }\nmod broken {\n";
+        let (chunks, index) = corpus(&[("src/buffer.rs", broken)]);
+        assert_eq!(
+            pins_for_names_with_rust_impls(&["CaptureBuffer".into()], &index, &chunks)
+                .pins
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rust_impl_additions_share_a_global_bound_and_character_budget() {
+        let mut source = String::new();
+        let names = vec![
+            "FirstBuffer".into(),
+            "SecondBuffer".into(),
+            "ThirdBuffer".into(),
+        ];
+        for name in &names {
+            source.push_str(&format!("struct {name};\n"));
+            for method in ["one", "two", "three"] {
+                source.push_str(&format!("impl {name} {{ fn {method}() {{}} }}\n"));
+            }
+        }
+        let (chunks, index) = corpus(&[("src/buffer.rs", &source)]);
+        let expanded = pins_for_names_with_rust_impls(&names, &index, &chunks);
+        assert_eq!(
+            expanded.pins.len(),
+            7,
+            "three original declarations plus four blocks"
+        );
+        assert!(
+            expanded.pins[3..]
+                .iter()
+                .all(|p| !p.chunk.text.contains("three()"))
+        );
+        assert!(
+            expanded.pins[..3]
+                .iter()
+                .all(|p| p.kind == DefinitionKind::Type)
+        );
+
+        let source = format!(
+            "struct CaptureBuffer;\nimpl CaptureBuffer {{ fn huge() {{ let _ = \"{}\"; }} }}\nimpl CaptureBuffer {{ fn small() {{}} }}\n",
+            "x".repeat(12_001)
+        );
+        let (chunks, index) = corpus(&[("src/buffer.rs", &source)]);
+        let expanded = pins_for_names_with_rust_impls(&["CaptureBuffer".into()], &index, &chunks);
+        assert_eq!(expanded.pins.len(), 2);
+        assert!(expanded.pins[1].chunk.text.contains("small()"));
     }
 
     #[test]

@@ -25,6 +25,32 @@ const GUIDANCE: &str = concat!(
     include_str!("guidance.md"),
     "<!-- oko:search:end -->"
 );
+// With Lupa the first answer usually holds the code, and the long text's
+// search advice invited a second search: agents fixing real bug reports used
+// fewer tokens with this short text. Not measured with other rerankers, so
+// they keep the long one.
+const GUIDANCE_LUPA: &str = concat!(
+    "<!-- oko:search:start -->\n",
+    include_str!("guidance_lupa.md"),
+    "<!-- oko:search:end -->"
+);
+
+/// The instructions `oko setup` writes: Lupa's short text when Lupa is the
+/// reranker in use, which an offline project (`--no-jev`) never is.
+fn guidance(offline: bool) -> &'static str {
+    guidance_for(!offline && uses_lupa(|name| std::env::var(name).ok()))
+}
+/// Whether the settings read through `lookup` choose Lupa. A setting that
+/// does not parse is not Lupa: the search will report it.
+fn uses_lupa(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    matches!(
+        oko::ranking::Backend::from_lookup(lookup),
+        Ok(oko::ranking::Backend::Api(api)) if api.name == "lupa"
+    )
+}
+fn guidance_for(lupa: bool) -> &'static str {
+    if lupa { GUIDANCE_LUPA } else { GUIDANCE }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Client {
@@ -1050,7 +1076,8 @@ fn split_shell_word(command: &str) -> Option<(String, &str)> {
     let end = command.find(char::is_whitespace).unwrap_or(command.len());
     Some((command[..end].to_owned(), &command[end..]))
 }
-fn instructions(original: &str) -> Result<String> {
+fn instructions(original: &str, offline: bool) -> Result<String> {
+    let guidance = guidance(offline);
     let start = original
         .match_indices(START)
         .map(|(i, _)| i)
@@ -1061,7 +1088,7 @@ fn instructions(original: &str) -> Result<String> {
         .collect::<Vec<_>>();
     match (start.as_slice(), end.as_slice()) {
         ([], []) => Ok(format!(
-            "{original}{}{GUIDANCE}\n",
+            "{original}{}{guidance}\n",
             if original.is_empty() {
                 ""
             } else if original.ends_with('\n') {
@@ -1071,7 +1098,7 @@ fn instructions(original: &str) -> Result<String> {
             }
         )),
         ([a], [b]) if a < b => Ok(format!(
-            "{}{GUIDANCE}{}",
+            "{}{guidance}{}",
             &original[..*a],
             &original[*b + END.len()..]
         )),
@@ -1486,7 +1513,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
         }
         for path in paths {
             let before = text(&path)?;
-            let after = instructions(before.as_deref().unwrap_or(""))?;
+            let after = instructions(before.as_deref().unwrap_or(""), options.offline)?;
             edits.push(Edit {
                 path,
                 before,
@@ -1593,6 +1620,34 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lupa_gets_the_short_instructions_and_other_rerankers_the_long_ones() {
+        let (lupa, other) = (guidance_for(true), guidance_for(false));
+        for text in [lupa, other] {
+            assert!(text.starts_with(START) && text.ends_with(END));
+            assert!(text.contains("## Oko code search"));
+        }
+        assert!(
+            lupa.len() * 2 < other.len(),
+            "{} {}",
+            lupa.len(),
+            other.len()
+        );
+        assert!(lupa.contains("the search is already done"));
+        assert!(other.contains("| Looking for | Use |") && !lupa.contains("| Looking for |"));
+        let chosen = |reranker: Option<&str>| {
+            uses_lupa(|name| {
+                reranker
+                    .filter(|_| name == "OKO_RERANKER")
+                    .map(str::to_owned)
+            })
+        };
+        assert_eq!(chosen(None), oko::ranking::DEFAULT_RERANKER == "lupa");
+        assert!(chosen(Some("lupa")));
+        for other in ["jev", "clef", "no-such-reranker"] {
+            assert!(!chosen(Some(other)), "{other}");
+        }
+    }
     #[test]
     fn codex_gets_one_prompt_hook_beside_the_users_own() {
         let theirs = "[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = \"command\"\ncommand = \"./ticket.sh\"\n";

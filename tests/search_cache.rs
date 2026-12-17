@@ -127,7 +127,10 @@ fn aged_unchanged_sources_skip_content_reads_but_restart_validates_again() {
     assert_eq!(cold.timings.validation, "full");
     let warm = assert_fresh(&mut cache, fixture.root.path());
     if warm.timings.fallback_reason.is_some()
-        || warm.timings.validation_reason == "unsupported-filesystem"
+        || matches!(
+            warm.timings.validation_reason.as_str(),
+            "unsupported-filesystem" | "watcher-starting" | "startup"
+        )
     {
         // Unsupported filesystems/backends must remain correct through full reads.
         assert_eq!(warm.timings.validation, "full");

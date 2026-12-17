@@ -142,6 +142,7 @@ code question as you send it.
 | Install, upgrade or troubleshoot | [Installation](docs/installation.md) |
 | Connect a tool by hand, or understand the MCP tool | [Client setup](docs/clients.md) · [MCP reference](docs/mcp.md) |
 | Configure keys, `.env` or caching | [Configuration](docs/configuration.md) |
+| Capture ranking, response-fitting and session-memory decisions locally | [Diagnostic capture](docs/diagnostics.md) |
 | Search from the terminal, or rank my own documents | [Search](docs/search.md) · [Document ranking](docs/ranking.md) |
 | See every benchmark and how it was run | [Benchmark results](docs/benchmark-results.md) |
 | Know what leaves my machine | [Privacy](docs/privacy.md) |
