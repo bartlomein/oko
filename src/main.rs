@@ -167,6 +167,16 @@ pub(crate) struct CodeResult {
 }
 
 impl CodeResult {
+    /// A chunk as a result with `score`.
+    pub(crate) fn new(chunk: &oko::search::Chunk, score: f64) -> Self {
+        Self {
+            path: chunk.path.clone(),
+            start_line: chunk.start_line,
+            end_line: chunk.end_line,
+            score,
+            text: chunk.text.clone(),
+        }
+    }
     /// A copy of the result as a chunk.
     pub(crate) fn to_chunk(&self) -> oko::search::Chunk {
         oko::search::Chunk {
@@ -403,13 +413,7 @@ fn lexical_results(chunks: &[search::Chunk]) -> Vec<CodeResult> {
     chunks
         .iter()
         .take(search::RESULT_LIMIT)
-        .map(|chunk| CodeResult {
-            path: chunk.path.clone(),
-            start_line: chunk.start_line,
-            end_line: chunk.end_line,
-            score: chunk.lexical_score,
-            text: chunk.text.clone(),
-        })
+        .map(|chunk| CodeResult::new(chunk, chunk.lexical_score))
         .collect()
 }
 
@@ -756,13 +760,7 @@ fn rank_code_with_stats_inner(
             .take(RUNNERS_UP)
             .map(|(id, score)| {
                 let chunk = &selected[id.parse::<usize>().expect("IDs generated locally")];
-                CodeResult {
-                    path: chunk.path.clone(),
-                    start_line: chunk.start_line,
-                    end_line: chunk.end_line,
-                    score: *score,
-                    text: chunk.text.clone(),
-                }
+                CodeResult::new(chunk, *score)
             })
             .collect();
         let mut scored: Vec<_> = ranking
@@ -790,13 +788,7 @@ fn rank_code_with_stats_inner(
     };
     let results = scored
         .into_iter()
-        .map(|(chunk, score)| CodeResult {
-            path: chunk.path,
-            start_line: chunk.start_line,
-            end_line: chunk.end_line,
-            score,
-            text: chunk.text,
-        })
+        .map(|(chunk, score)| CodeResult::new(&chunk, score))
         .collect();
     Ok((results, stats))
 }
@@ -935,13 +927,7 @@ fn run() -> Result<()> {
             let results = run
                 .results
                 .iter()
-                .map(|f| CodeResult {
-                    path: f.chunk.path.clone(),
-                    start_line: f.chunk.start_line,
-                    end_line: f.chunk.end_line,
-                    text: f.chunk.text.clone(),
-                    score: f.score,
-                })
+                .map(|f| CodeResult::new(&f.chunk, f.score))
                 .collect();
             let mut metadata = serde_json::to_value(&run)?;
             metadata.as_object_mut().unwrap().remove("results");

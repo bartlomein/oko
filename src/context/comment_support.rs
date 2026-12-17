@@ -34,22 +34,15 @@ impl ContextPacket {
                 continue;
             }
             let entry = parsed.entry(old.path.clone()).or_insert_with(|| {
-                let mut lines = BTreeMap::new();
-                let mut bytes = 0;
-                for c in corpus.iter().filter(|c| c.path == old.path) {
-                    bytes += c.text.len();
-                    if bytes > crate::navigation::PARSED_FILE_BYTES * 2 {
-                        return None;
-                    }
-                    for (n, text) in crate::search::chunk_lines(c)? {
-                        if lines
-                            .insert(n, text.to_owned())
-                            .is_some_and(|previous| previous != text)
-                        {
-                            return None;
-                        }
-                    }
-                }
+                let lines: BTreeMap<usize, String> = crate::search::file_lines(
+                    corpus,
+                    &old.path,
+                    crate::navigation::PARSED_FILE_BYTES * 2,
+                    None,
+                )?
+                .into_iter()
+                .map(|(number, text)| (number, text.to_owned()))
+                .collect();
                 if lines.is_empty() || lines.keys().copied().ne(1..=lines.len()) {
                     return None;
                 }

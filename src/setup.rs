@@ -492,12 +492,20 @@ fn codex_prompt_hook(doc: &mut DocumentMut, prefetch: bool) -> Result<()> {
 const OPENCODE_PLUGIN: &str = include_str!("opencode_prefetch.js");
 const OPENCODE_PLUGIN_PATH: &str = ".opencode/plugins/oko-prefetch.js";
 const OPENCODE_PLUGIN_MARKER: &str = "// Managed by oko setup";
-fn opencode_plugin(exe: &Path, root: &Path, rg: &Path, offline: bool) -> Result<String> {
+/// A client plugin's source with this project's server command and
+/// environment filled in.
+fn plugin_source(
+    template: &str,
+    exe: &Path,
+    root: &Path,
+    rg: &Path,
+    offline: bool,
+) -> Result<String> {
     let mut command = vec![exe.to_str().context("Executable path must be UTF-8")?];
     command.extend(server_args(root, offline)?);
     let environment =
         serde_json::json!({"OKO_RIPGREP": rg.to_str().context("ripgrep path must be UTF-8")?});
-    Ok(OPENCODE_PLUGIN
+    Ok(template
         .replace("__OKO_COMMAND__", &serde_json::to_string(&command)?)
         .replace("__OKO_ENV__", &serde_json::to_string(&environment)?))
 }
@@ -652,18 +660,6 @@ fn pi_config(original: &str, exe: &Path, root: &Path, rg: &Path, offline: bool) 
         return Ok(original.into());
     }
     Ok(serde_json::to_string_pretty(&doc)? + "\n")
-}
-fn pi_plugin(exe: &Path, root: &Path, rg: &Path, offline: bool) -> Result<String> {
-    let mut command = vec![exe.to_str().context("Executable path must be UTF-8")?];
-    command.extend(server_args(root, offline)?);
-    Ok(PI_PLUGIN
-        .replace("__OKO_COMMAND__", &serde_json::to_string(&command)?)
-        .replace(
-            "__OKO_ENV__",
-            &serde_json::to_string(&serde_json::json!({
-                "OKO_RIPGREP": rg.to_str().context("ripgrep path must be UTF-8")?
-            }))?,
-        ))
 }
 /// Cursor's rule beside the prompt hook. Cursor's model double-checks an
 /// attached answer at length and, asked to search with Oko, spends a round
@@ -1328,7 +1324,13 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
             edits.push(Edit {
                 path: plugin,
                 before: existing,
-                after: opencode_plugin(&executable, &options.root, &rg, options.offline)?,
+                after: plugin_source(
+                    OPENCODE_PLUGIN,
+                    &executable,
+                    &options.root,
+                    &rg,
+                    options.offline,
+                )?,
             });
             ignored.push((
                 "/.opencode/plugins/oko-prefetch.js",
@@ -1373,7 +1375,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
             edits.push(Edit {
                 path: plugin,
                 before: existing,
-                after: pi_plugin(&executable, &options.root, &rg, options.offline)?,
+                after: plugin_source(PI_PLUGIN, &executable, &options.root, &rg, options.offline)?,
             });
             ignored.push((
                 "/.pi/extensions/oko-prefetch.js",

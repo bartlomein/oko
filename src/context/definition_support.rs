@@ -110,22 +110,14 @@ impl ContextPacket {
         {
             return vec![];
         }
-        let mut lines = BTreeMap::new();
-        let mut examined = 0;
-        for chunk in corpus.iter().filter(|c| c.path == primary.path) {
-            examined += chunk.text.len();
-            if examined > PARSED_FILE_BYTES || started.elapsed() > Duration::from_millis(50) {
-                return vec![];
-            }
-            let Some(chunk_lines) = crate::search::chunk_lines(chunk) else {
-                return vec![];
-            };
-            for (n, text) in chunk_lines {
-                if lines.insert(n, text).is_some_and(|old| old != text) {
-                    return vec![];
-                }
-            }
-        }
+        let Some(lines) = crate::search::file_lines(
+            corpus,
+            &primary.path,
+            PARSED_FILE_BYTES,
+            Some(started + Duration::from_millis(50)),
+        ) else {
+            return vec![];
+        };
         if !plain_method(main, &lines)
             || !lines
                 .get(&definitions[owner].start_line)

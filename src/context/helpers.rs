@@ -10,10 +10,7 @@ use crate::{
     search::{self, Chunk},
 };
 use serde::Serialize;
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser};
 
 #[derive(Clone, Debug, Serialize)]
@@ -118,32 +115,18 @@ impl ContextPacket {
             return vec![];
         }
         let path = primary.excerpt.path.clone();
-        let mut lines = BTreeMap::new();
-        let mut examined_bytes = 0;
-        for chunk in corpus {
-            if started.elapsed() > Duration::from_millis(50) {
-                return vec![];
-            }
-            if chunk.path != path {
-                continue;
-            }
-            // Bound work before inserting duplicate source or allocating a
-            // reconstruction; heavy overlap is grounds to abstain, too.
-            examined_bytes += chunk.text.len();
-            if examined_bytes > PARSED_FILE_BYTES {
-                return vec![];
-            }
-            let Some(chunk_lines) = search::chunk_lines(chunk) else {
-                return vec![];
-            };
-            for (line, text) in chunk_lines {
-                if lines.len() >= 32_768 || started.elapsed() > Duration::from_millis(50) {
-                    return vec![];
-                }
-                if lines.insert(line, text).is_some_and(|old| old != text) {
-                    return vec![];
-                }
-            }
+        // The byte bound applies before any reconstruction; heavy overlap
+        // between chunks is grounds to abstain, too.
+        let Some(lines) = search::file_lines(
+            corpus,
+            &path,
+            PARSED_FILE_BYTES,
+            Some(started + Duration::from_millis(50)),
+        ) else {
+            return vec![];
+        };
+        if lines.len() > 32_768 {
+            return vec![];
         }
         let Some((&last, _)) = lines.last_key_value() else {
             return vec![];

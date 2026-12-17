@@ -151,21 +151,12 @@ impl PythonScopes {
     }
     fn parse(corpus: &[Chunk], path: &str) -> Option<Facts> {
         let started = Instant::now();
-        let mut lines = BTreeMap::new();
-        let mut bytes = 0;
-        for chunk in corpus.iter().filter(|c| c.path == path) {
-            bytes += chunk.text.len();
-            if bytes > crate::navigation::PARSED_FILE_BYTES
-                || started.elapsed() > Duration::from_millis(50)
-            {
-                return None;
-            }
-            for (line, value) in crate::search::chunk_lines(chunk)? {
-                if lines.insert(line, value).is_some_and(|old| old != value) {
-                    return None;
-                }
-            }
-        }
+        let lines = crate::search::file_lines(
+            corpus,
+            path,
+            crate::navigation::PARSED_FILE_BYTES,
+            Some(started + Duration::from_millis(50)),
+        )?;
         if lines.is_empty() || *lines.last_key_value()?.0 != lines.len() || lines.len() > 32_768 {
             return None;
         }
