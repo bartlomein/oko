@@ -1644,7 +1644,7 @@ mod tests {
         };
         assert_eq!(chosen(None), oko::ranking::DEFAULT_RERANKER == "lupa");
         assert!(chosen(Some("lupa")));
-        for other in ["jev", "clef", "no-such-reranker"] {
+        for other in ["jev", "rerank-api", "no-such-reranker"] {
             assert!(!chosen(Some(other)), "{other}");
         }
     }

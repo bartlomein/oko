@@ -56,10 +56,7 @@ const OTHER_CANDIDATE_FLOOR: f64 = 0.2;
 /// which reads whole chunks, gets the provider's full timeout by default.
 fn jev_patience() -> Duration {
     let default = match oko::ranking::Backend::from_env() {
-        // Hosted decision models get Jev's patience, so a comparison is fair.
-        Ok(oko::ranking::Backend::Jev | oko::ranking::Backend::Decisions(_)) | Err(_) => {
-            JEV_PATIENCE
-        }
+        Ok(oko::ranking::Backend::Jev) | Err(_) => JEV_PATIENCE,
         Ok(oko::ranking::Backend::Api(_)) => oko::ranking::JEV_TIMEOUT,
     };
     std::env::var("OKO_JEV_TIMEOUT_MS")
@@ -71,8 +68,8 @@ fn jev_patience() -> Duration {
 }
 
 /// The prompt hook's wait for each ranking call, OKO_PREFETCH_TIMEOUT_MS
-/// overriding: Jev and hosted decision models keep 2.5 s, a model served on
-/// this machine gets [`PREFETCH_LOCAL_PATIENCE`].
+/// overriding: Jev keeps 2.5 s, a model served on this machine gets
+/// [`PREFETCH_LOCAL_PATIENCE`].
 fn prefetch_patience() -> Duration {
     let default = match oko::ranking::Backend::from_env() {
         Ok(oko::ranking::Backend::Api(_)) => PREFETCH_LOCAL_PATIENCE,
@@ -116,9 +113,9 @@ fn prefetch_refill() -> Refill {
 }
 
 /// For a model served over the rerank API (`lupa`, `rerank-api`): on unless
-/// the setting is `0`. Jev and the hosted decision models are never refilled,
-/// whatever the setting: they accept two or so candidates a list, so their
-/// fit has almost nothing to drop, and their answers stay as they are.
+/// the setting is `0`. Jev is never refilled,
+/// whatever the setting: it accepts two or so candidates a list, so its fit
+/// has almost nothing to drop, and its answers stay as they are.
 fn refills(setting: Option<&str>, backend: Option<&oko::ranking::Backend>) -> Refill {
     if !matches!(backend, Some(oko::ranking::Backend::Api(_))) {
         return Refill::Off;
@@ -139,8 +136,8 @@ fn prefetch_read_hint() -> bool {
     )
 }
 
-/// Jev and the hosted decision models keep their header whatever the
-/// setting: it was written for their answers, which seldom lack a part.
+/// Jev keeps its header whatever the setting: it was written for Jev's
+/// answers, which seldom lack a part.
 fn read_hints(setting: Option<&str>, backend: Option<&oko::ranking::Backend>) -> bool {
     matches!(backend, Some(oko::ranking::Backend::Api(_)))
         && setting.is_none_or(|value| value.trim() != "0")
@@ -4132,15 +4129,6 @@ mod tests {
                 ("OKO_RERANKER", "rerank-api"),
                 ("OKO_RERANKER_URL", "http://localhost:9"),
             ],
-            vec![
-                ("OKO_RERANKER", "openai-decisions"),
-                ("OPENAI_API_KEY", "test-key"),
-            ],
-            vec![
-                ("OKO_RERANKER", "clef"),
-                ("CLOUDFLARE_ACCOUNT_ID", "test"),
-                ("CLOUDFLARE_API_TOKEN", "test-token"),
-            ],
             vec![("OKO_RERANKER", "invalid")],
         ] {
             let other = backend(&settings);
@@ -4184,30 +4172,14 @@ mod tests {
         use oko::prefetch::{CURSOR_HEADER, HEADER, LOCAL_HEADER, header};
         use oko::ranking::Backend;
         let clients = ["cursor", "claude", "codex", "opencode", "pi", ""];
-        let cloudflare = |model: &'static str| {
-            backend(&[
-                ("OKO_RERANKER", "clef"),
-                ("OKO_CLEF_MODEL", model),
-                ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
-                ("CLOUDFLARE_API_TOKEN", "test-token"),
-            ])
-        };
 
-        // Jev, the hosted decision models and a reranker setting that names
-        // none: the header as it was, whatever the switch says.
+        // Jev and a reranker setting that names none: the header as it was,
+        // whatever the switch says.
         let jev = backend(&[("OKO_RERANKER", "jev")]);
-        let (clef, clef_flash) = (cloudflare("clef"), cloudflare("clef-flash"));
-        let openai = backend(&[
-            ("OKO_RERANKER", "openai-decisions"),
-            ("OPENAI_API_KEY", "test-key"),
-        ]);
         let unknown = backend(&[("OKO_RERANKER", "nonsense")]);
         assert_eq!(jev.as_ref().ok(), Some(&Backend::Jev));
-        for decisions in [&clef, &clef_flash, &openai] {
-            assert!(matches!(decisions, Ok(Backend::Decisions(_))));
-        }
         assert!(unknown.is_err());
-        for backend in [&jev, &clef, &clef_flash, &openai, &unknown] {
+        for backend in [&jev, &unknown] {
             for setting in [None, Some("0"), Some("1"), Some(""), Some("on")] {
                 let hint = read_hints(setting, backend.as_ref().ok());
                 assert!(!hint, "{backend:?} {setting:?}");
@@ -4257,44 +4229,16 @@ mod tests {
     #[test]
     fn refilling_is_for_scoring_models_only_and_zero_turns_it_off() {
         use oko::ranking::Backend;
-        let settings = [
-            None,
-            Some("0"),
-            Some("a"),
-            Some("A"),
-            Some("b"),
-            Some(" B\n"),
-            Some(""),
-            Some("1"),
-            Some("off"),
-        ];
+        let settings = [None, Some("0"), Some("a"), Some(""), Some("1"), Some("off")];
 
-        // Jev, the hosted decision models and a reranker setting that names
-        // none: never, whatever the switch says.
+        // Jev and a reranker setting that names none: never, whatever the
+        // switch says.
         let jev = backend(&[("OKO_RERANKER", "jev")]);
-        let clef = backend(&[
-            ("OKO_RERANKER", "clef"),
-            ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
-            ("CLOUDFLARE_API_TOKEN", "test-token"),
-        ]);
-        let clef_flash = backend(&[
-            ("OKO_RERANKER", "clef"),
-            ("OKO_CLEF_MODEL", "clef-flash"),
-            ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
-            ("CLOUDFLARE_API_TOKEN", "test-token"),
-        ]);
-        let openai = backend(&[
-            ("OKO_RERANKER", "openai-decisions"),
-            ("OPENAI_API_KEY", "test-key"),
-        ]);
         let unknown = backend(&[("OKO_RERANKER", "nonsense")]);
         let no_url = backend(&[("OKO_RERANKER", "rerank-api")]);
         assert_eq!(jev.as_ref().ok(), Some(&Backend::Jev));
-        for decisions in [&clef, &clef_flash, &openai] {
-            assert!(matches!(decisions, Ok(Backend::Decisions(_))));
-        }
         assert!(unknown.is_err() && no_url.is_err());
-        for backend in [&jev, &clef, &clef_flash, &openai, &unknown, &no_url] {
+        for backend in [&jev, &unknown, &no_url] {
             for setting in settings {
                 assert_eq!(
                     refills(setting, backend.as_ref().ok()),
