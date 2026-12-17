@@ -16,6 +16,6 @@ pub mod stemmer;
 pub mod usages;
 
 pub use ranking::{
-    ItemRanking, JevCallStats, JevUsage, RankItem, RankOptions, RankedItem, RankingIntent,
+    ItemRanking, RankCallStats, RankItem, RankOptions, RankedItem, RankingIntent, TokenUsage,
     parse_items, rank_items,
 };

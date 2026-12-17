@@ -189,8 +189,8 @@ pub(crate) const PROJECTS_FILE: &str = "projects.json";
 pub(crate) struct Project {
     pub root: PathBuf,
     pub clients: Vec<String>,
-    #[serde(default)]
-    pub no_jev: bool,
+    #[serde(default, rename = "noJev")]
+    pub offline: bool,
     #[serde(default)]
     pub no_instructions: bool,
     #[serde(default)]
@@ -211,7 +211,7 @@ impl Project {
             self.clients.join(",").into(),
         ];
         for (set, flag) in [
-            (self.no_jev, "--no-jev"),
+            (self.offline, "--no-jev"),
             (self.no_instructions, "--no-instructions"),
             (self.no_hooks, "--no-hooks"),
             (self.no_prefetch, "--no-prefetch"),
@@ -276,7 +276,7 @@ fn record_project(install: &Path, options: &Options) -> Result<()> {
     let entry = Project {
         root: options.root.clone(),
         clients: Vec::new(),
-        no_jev: options.offline,
+        offline: options.offline,
         no_instructions: !options.instructions,
         no_hooks: !options.hooks,
         no_prefetch: !options.prefetch,

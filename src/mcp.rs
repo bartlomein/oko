@@ -54,16 +54,16 @@ const OTHER_CANDIDATE_FLOOR: f64 = 0.2;
 /// OKO_JEV_TIMEOUT_MS, between half a second and the provider's own timeout.
 /// It bounds whichever reranker is chosen; a model served on this machine,
 /// which reads whole chunks, gets the provider's full timeout by default.
-fn jev_patience() -> Duration {
+fn rank_patience() -> Duration {
     let default = match oko::ranking::Backend::from_env() {
         Ok(oko::ranking::Backend::Jev) | Err(_) => JEV_PATIENCE,
-        Ok(oko::ranking::Backend::Api(_)) => oko::ranking::JEV_TIMEOUT,
+        Ok(oko::ranking::Backend::Api(_)) => oko::ranking::RANK_TIMEOUT,
     };
     std::env::var("OKO_JEV_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(default, |ms| {
-            Duration::from_millis(ms.clamp(500, oko::ranking::JEV_TIMEOUT.as_millis() as u64))
+            Duration::from_millis(ms.clamp(500, oko::ranking::RANK_TIMEOUT.as_millis() as u64))
         })
 }
 
@@ -79,7 +79,7 @@ fn prefetch_patience() -> Duration {
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(default, |ms| {
-            Duration::from_millis(ms.clamp(500, oko::ranking::JEV_TIMEOUT.as_millis() as u64))
+            Duration::from_millis(ms.clamp(500, oko::ranking::RANK_TIMEOUT.as_millis() as u64))
         })
 }
 
@@ -492,7 +492,7 @@ const MAX_CONCURRENT_SEARCHES: usize = 4;
 #[derive(Clone)]
 struct OkoServer {
     root: PathBuf,
-    no_jev: bool,
+    offline: bool,
     gate: Arc<Semaphore>,
     cache: Arc<Mutex<WorkspaceCache>>,
     memory: Arc<Mutex<Memory>>,
@@ -582,7 +582,7 @@ impl OkoServer {
         if input.max_steps.is_some_and(|n| !(1..=5).contains(&n)) {
             bail!("max_steps must be between 1 and 5.");
         }
-        if input.deep && self.no_jev {
+        if input.deep && self.offline {
             bail!("Deep search requires Jev; this server is running with --no-jev.");
         }
         if input.deep && !oko::ranking::Backend::from_env()?.needs_typesafe_key() {
@@ -681,7 +681,7 @@ impl OkoServer {
     fn search(&self, input: SearchInput, cancelled: impl Fn() -> bool) -> Result<CallToolResult> {
         let _span = diagnostics::span("search", || {
             json!({"input": input,
-            "root": self.root, "localOnly": self.no_jev})
+            "root": self.root, "localOnly": self.offline})
         });
         let result = self.search_inner(input, cancelled);
         diagnostics::event("search.outcome", || match &result {
@@ -731,12 +731,12 @@ impl OkoServer {
             .unwrap_or_else(|| symbols.join(" "));
         let question = question_text.as_str();
         // Credentials belong to the operator-selected root, never a model-selected subdirectory.
-        let key = if self.no_jev {
+        let key = if self.offline {
             None
         } else {
             super::api_key(&self.root)?
         };
-        if !self.no_jev && key.is_none() {
+        if !self.offline && key.is_none() {
             bail!(
                 "No TypeSafe key configured. Run `oko auth login` or set TYPESAFE_API_KEY for the server."
             );
@@ -805,8 +805,8 @@ impl OkoServer {
         let notes = self.notes(&ask, &mut found, &workspace.timings, investigation.as_ref());
         let shown_question = prefix(question, 512);
         let metadata = json!({"question":shown_question, "questionTruncated":shown_question.len() < question.len(), "directory":directory,
-            "ranking":if self.no_jev {"lexical"} else if found.lexical_fallback.is_some() {"lexical-fallback"} else {"jev"},
-            "reranker":if self.no_jev {None} else {oko::ranking::Backend::from_env().ok().map(|backend| backend.name())},
+            "ranking":if self.offline {"lexical"} else if found.lexical_fallback.is_some() {"lexical-fallback"} else {"jev"},
+            "reranker":if self.offline {None} else {oko::ranking::Backend::from_env().ok().map(|backend| backend.name())},
             "investigation":investigation, "retrieval":found.retrieval, "floor":found.floor, "focused":found.focused,
             "coverage":{"files":snapshot.coverage(), "parsedFiles":snapshot.navigation().coverage().parsed_files,
                 "partialFiles":snapshot.navigation().coverage().partial_files, "definitions":snapshot.navigation().coverage().definitions},
@@ -867,7 +867,7 @@ impl OkoServer {
             json!({"kind": "search",
             "backend": oko::ranking::Backend::from_env().ok().map(|backend| backend.name()),
             "limitBytes": limit, "explicit": explicit,
-            "gates": {"localOnly": self.no_jev, "multipleQuestions": !questions.is_empty(),
+            "gates": {"localOnly": self.offline, "multipleQuestions": !questions.is_empty(),
                 "symbols": !symbols.is_empty(), "mode": input.mode,
                 "directAnswer": found.direct.is_some(), "lexicalFallback": found.lexical_fallback,
                 "overlapping": flight.overlapping()}})
@@ -896,7 +896,7 @@ impl OkoServer {
     fn prefetch(&self, mut input: SearchInput, cancelled: &dyn Fn() -> bool) -> CallToolResult {
         let _span = diagnostics::span("prefetch", || {
             json!({"input": input,
-            "root": self.root, "localOnly": self.no_jev})
+            "root": self.root, "localOnly": self.offline})
         });
         let started = Instant::now();
         let value = input.prefetch.take().unwrap_or_default();
@@ -963,12 +963,12 @@ impl OkoServer {
         let read = match read_prefetch_prompt(
             prompt,
             oko::ranking::Backend::from_env().ok().as_ref(),
-            self.no_jev,
+            self.offline,
         ) {
             Ok(read) => read,
             Err(reason) => return Ok(Prefetched::Nothing(reason)),
         };
-        let key = if self.no_jev {
+        let key = if self.offline {
             None
         } else {
             match super::api_key(&self.root)? {
@@ -1014,17 +1014,17 @@ impl OkoServer {
             json!({"prompt": prompt,
             "question": read.question, "names": names, "paths": read.paths,
             "namedPins": named_pins, "namesFile": names_file, "strong": strong,
-            "codeShaped": read.code_shaped, "localOnly": self.no_jev,
-            "accepted": strong || read.code_shaped && !self.no_jev,
+            "codeShaped": read.code_shaped, "localOnly": self.offline,
+            "accepted": strong || read.code_shaped && !self.offline,
             "cache": workspace.timings, "cacheWaitMs": cache_wait_ms})
         });
         // With Lupa, a prompt the reader calls "not code" is still searched. Its answer is sent
         // only when Lupa's best score clears the open gate, further down.
-        let read_accepts = strong || read.code_shaped && !self.no_jev;
+        let read_accepts = strong || read.code_shaped && !self.offline;
         let open_gate = if read_accepts {
             None
         } else {
-            lupa_open_gate(self.no_jev)
+            lupa_open_gate(self.offline)
         };
         if !(read_accepts || open_gate.is_some()) {
             return Ok(Prefetched::Nothing("not code"));
@@ -1095,7 +1095,7 @@ impl OkoServer {
         };
         // Keyword order is not a judgement: without Jev's, only the
         // definitions the prompt names are shown.
-        let judged = !self.no_jev && found.lexical_fallback.is_none();
+        let judged = !self.offline && found.lexical_fallback.is_none();
         diagnostics::event("prefetch.ranked", || {
             json!({"judged": judged,
             "found": found.diagnostic_snapshot()})
@@ -1190,7 +1190,7 @@ impl OkoServer {
             && lupa_helper_threshold(
                 oko::ranking::Backend::from_env().ok().as_ref(),
                 judged,
-                self.no_jev,
+                self.offline,
             )
             .is_some()
         {
@@ -1274,7 +1274,7 @@ impl OkoServer {
             && lupa_helper_threshold(
                 oko::ranking::Backend::from_env().ok().as_ref(),
                 judged,
-                self.no_jev,
+                self.offline,
             )
             .is_some()
         {
@@ -1311,7 +1311,7 @@ impl OkoServer {
         let helpers = lupa_helper_threshold(
             oko::ranking::Backend::from_env().ok().as_ref(),
             judged && found.direct.is_none(),
-            self.no_jev,
+            self.offline,
         )
         .map(|threshold| {
             // Scores here include candidates omitted by the five-result cap.
@@ -1497,12 +1497,12 @@ impl OkoServer {
             // bounded expansion specific to Lupa's explicit-symbol route;
             // prompt pins, ranked searches and local-only mode stay as they are.
             let include_impls = route == Route::Named
-                && !self.no_jev
+                && !self.offline
                 && matches!(oko::ranking::Backend::from_env(),
                     Ok(oko::ranking::Backend::Api(api)) if api.name == "lupa");
             diagnostics::event("retrieval.named_policy", || {
                 json!({"rustImpls": include_impls, "route": format!("{route:?}"),
-                    "localOnly": self.no_jev, "symbols": ask.symbols})
+                    "localOnly": self.offline, "symbols": ask.symbols})
             });
             if include_impls {
                 oko::floor::pins_for_names_with_rust_impls(
@@ -1571,17 +1571,17 @@ impl OkoServer {
     /// the ranking of its identifiers, literals and first sentence is fused in.
     fn shortlist(&self, ask: &Ask<'_>) -> (Vec<search::Chunk>, Option<Value>) {
         let intent = ask.input.intent.into();
-        let shortlist = if self.no_jev {
+        let shortlist = if self.offline {
             ask.snapshot.rank(ask.question)
         } else {
             ask.snapshot.rank_with_intent(ask.question, intent)
         };
         diagnostics::event("retrieval.shortlist", || {
             json!({"question": ask.question,
-            "intent": intent.name(), "localOnly": self.no_jev, "chunks": shortlist})
+            "intent": intent.name(), "localOnly": self.offline, "chunks": shortlist})
         });
         match search::focused_terms(ask.question) {
-            Some(terms) if !self.no_jev => {
+            Some(terms) if !self.offline => {
                 let focused_list = ask.snapshot.rank_with_intent(&terms, intent);
                 diagnostics::event(
                     "retrieval.focused",
@@ -1697,15 +1697,15 @@ impl OkoServer {
             question,
             &shortlist,
             corpus,
-            if self.no_jev {
+            if self.offline {
                 super::Reranker::Lexical
             } else {
-                super::Reranker::Jev {
+                super::Reranker::Model {
                     key: ask.key.clone(),
                     patience: Some(if ask.lean {
                         prefetch_patience()
                     } else {
-                        jev_patience()
+                        rank_patience()
                     }),
                     recover: !ask.lean,
                 }
@@ -1845,7 +1845,7 @@ impl OkoServer {
         // that names a definition gets its listing.
         let force_listing = matches!(ask.input.mode, Some(Mode::Usages | Mode::Enumerate));
         let corpus = snapshot.chunks();
-        let no_jev = self.no_jev;
+        let offline = self.offline;
         let lean = ask.lean;
         let diagnostic_context = diagnostics::capture_context();
         let outcomes: Vec<Result<Outcome>> = std::thread::scope(|scope| {
@@ -1862,7 +1862,7 @@ impl OkoServer {
                             json!({
                             "index": index, "question": question, "lean": lean})
                         });
-                        let shortlist = if no_jev {
+                        let shortlist = if offline {
                             snapshot.rank(question)
                         } else {
                             snapshot.rank_with_intent(question, intent)
@@ -1878,15 +1878,15 @@ impl OkoServer {
                             question,
                             &shortlist,
                             corpus,
-                            if no_jev {
+                            if offline {
                                 super::Reranker::Lexical
                             } else {
-                                super::Reranker::Jev {
+                                super::Reranker::Model {
                                     key,
                                     patience: Some(if lean {
                                         prefetch_patience()
                                     } else {
-                                        jev_patience()
+                                        rank_patience()
                                     }),
                                     recover: !lean,
                                 }
@@ -2089,7 +2089,7 @@ impl OkoServer {
                 "question": prefix(&outcome.question, 200),
                 "results": outcome.results.len(),
                 "pins": outcome.found.pins.len(),
-                "jevCalls": outcome.stats.jev_calls.len(),
+                "jevCalls": outcome.stats.rank_calls.len(),
                 "rerankMs": outcome.stats.rerank_ms,
                 "lexicalFallback": outcome.stats.lexical_fallback,
             }));
@@ -2110,11 +2110,11 @@ impl OkoServer {
                 many.floor.notes.extend(outcome.found.notes);
             }
             many.candidates.extend(outcome.stats.candidates);
-            many.jev_calls.extend(outcome.stats.jev_calls);
+            many.rank_calls.extend(outcome.stats.rank_calls);
         }
         many.retrieval = json!({
             "questions": per_question,
-            "jevCalls": many.jev_calls,
+            "jevCalls": many.rank_calls,
             "candidates": many.candidates,
             "slimmedForListing": many.slimmed,
         });
@@ -2358,7 +2358,7 @@ struct Many {
     floor: oko::floor::Floor,
     notes: Vec<String>,
     candidates: Vec<super::CandidateScore>,
-    jev_calls: Vec<oko::ranking::JevCallStats>,
+    rank_calls: Vec<oko::ranking::RankCallStats>,
     lexical_fallback: Option<&'static str>,
     /// Questions answered by a many-file listing, shown with one excerpt.
     slimmed: usize,
@@ -3303,7 +3303,7 @@ impl OkoServer {
         let diagnostic_context = {
             let _received = diagnostics::root_span("mcp.received", || {
                 json!({"input": input,
-                "root": self.root, "localOnly": self.no_jev, "protocolVersion": protocol_version,
+                "root": self.root, "localOnly": self.offline, "protocolVersion": protocol_version,
                     "requestId": context.id, "maxConcurrentSearches": MAX_CONCURRENT_SEARCHES})
             });
             diagnostics::capture_context()
@@ -3424,7 +3424,7 @@ impl OkoServer {
     // explicitly and receive the existing error instead of a different search.
     fn configured_router(&self) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
         let mut router = Self::tool_router();
-        if !self.no_jev
+        if !self.offline
             && matches!(
                 oko::ranking::Backend::from_env(),
                 Ok(oko::ranking::Backend::Jev)
@@ -3453,7 +3453,7 @@ impl ServerHandler for OkoServer {
         let mut capabilities = rmcp::model::ServerCapabilities::builder()
             .enable_tools()
             .build();
-        if !self.no_jev
+        if !self.offline
             && matches!(oko::ranking::Backend::from_env(), Ok(oko::ranking::Backend::Api(api)) if api.name == "lupa")
         {
             let wait = (prefetch_patience().as_millis() + 2_000).clamp(5_000, 15_000) as u64;
@@ -3474,14 +3474,14 @@ impl ServerHandler for OkoServer {
 /// The workspace root and local-only flag from `--root DIRECTORY [--no-jev]`.
 fn workspace(args: &[String], cwd: &Path) -> Result<(PathBuf, bool)> {
     let mut root = None;
-    let mut no_jev = false;
+    let mut offline = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" if root.is_none() => {
                 root = Some(args.next().context("--root needs a directory.")?)
             }
-            "--no-jev" if !no_jev => no_jev = true,
+            "--no-jev" if !offline => offline = true,
             _ => bail!("Invalid MCP arguments.\n{USAGE}"),
         }
     }
@@ -3500,14 +3500,14 @@ fn workspace(args: &[String], cwd: &Path) -> Result<(PathBuf, bool)> {
         bail!("MCP workspace root must be a directory.");
     }
     oko::jev_log::set_workspace(&root);
-    Ok((root, no_jev))
+    Ok((root, offline))
 }
 
 impl OkoServer {
-    fn new(root: PathBuf, no_jev: bool) -> Self {
+    fn new(root: PathBuf, offline: bool) -> Self {
         OkoServer {
             root,
-            no_jev,
+            offline,
             gate: Arc::new(Semaphore::new(MAX_CONCURRENT_SEARCHES)),
             cache: Arc::new(Mutex::new(WorkspaceCache::new())),
             memory: Arc::new(Mutex::new(Memory::default())),
@@ -3522,12 +3522,12 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    let (root, no_jev) = workspace(args, cwd)?;
-    let server = OkoServer::new(root, no_jev);
+    let (root, offline) = workspace(args, cwd)?;
+    let server = OkoServer::new(root, offline);
     prewarm(&server);
     // The daily check for a newer release, for the session-start notice;
     // local-only mode makes no network calls.
-    if !no_jev {
+    if !offline {
         std::thread::spawn(|| crate::update::refresh(Duration::from_secs(5)));
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -3552,7 +3552,7 @@ pub fn cursor_prompt(args: &[String], cwd: &Path) -> Result<()> {
         &mut std::io::Read::take(std::io::stdin(), 1 << 20),
         &mut input,
     );
-    let context = workspace(args, cwd).ok().and_then(|(root, no_jev)| {
+    let context = workspace(args, cwd).ok().and_then(|(root, offline)| {
         let event: Value = serde_json::from_str(&input).ok()?;
         diagnostics::event("cursor.input", || {
             json!({"prompt": event["prompt"],
@@ -3564,7 +3564,7 @@ pub fn cursor_prompt(args: &[String], cwd: &Path) -> Result<()> {
         }))
         .ok()?;
         let result =
-            serde_json::to_value(OkoServer::new(root, no_jev).prefetch(search, &|| false)).ok()?;
+            serde_json::to_value(OkoServer::new(root, offline).prefetch(search, &|| false)).ok()?;
         let hook: Value = serde_json::from_str(result["content"][0]["text"].as_str()?).ok()?;
         hook["hookSpecificOutput"]["additionalContext"]
             .as_str()

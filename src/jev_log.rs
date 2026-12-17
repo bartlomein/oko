@@ -2,7 +2,7 @@
 //! cost. Each line holds the time, workspace, phase, outcome and token counts
 //! of one request: never the question, code or key. One file per month in the
 //! user cache directory; `OKO_JEV_LOG_DIR` moves it, `OKO_NO_JEV_LOG=1` stops it.
-use crate::ranking::JevCallStats;
+use crate::ranking::RankCallStats;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,7 +53,7 @@ fn directory() -> Option<PathBuf> {
 }
 
 /// Log one request. Logging never fails a search.
-pub fn record(call: &JevCallStats) {
+pub fn record(call: &RankCallStats) {
     if std::env::var_os("OKO_NO_JEV_LOG").is_some() {
         return;
     }

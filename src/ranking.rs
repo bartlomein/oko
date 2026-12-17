@@ -313,30 +313,30 @@ fn threshold_of(lookup: &impl Fn(&str) -> Option<String>) -> Result<f64> {
 pub struct RankOptions {
     pub api_key: Option<String>,
     pub limit: usize,
-    pub no_jev: bool,
+    pub offline: bool,
     pub intent: RankingIntent,
     /// Total time allowed for one provider request.
     pub timeout: Duration,
 }
 
 /// The SDK's total request timeout, for callers with no fallback.
-pub const JEV_TIMEOUT: Duration = Duration::from_secs(10);
+pub const RANK_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Default for RankOptions {
     fn default() -> Self {
         Self {
             api_key: None,
             limit: 5,
-            no_jev: false,
+            offline: false,
             intent: RankingIntent::General,
-            timeout: JEV_TIMEOUT,
+            timeout: RANK_TIMEOUT,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JevUsage {
+pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
@@ -346,7 +346,7 @@ pub struct JevUsage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JevCallStats {
+pub struct RankCallStats {
     pub phase: String,
     pub duration_ns: u64,
     pub request_bytes: usize,
@@ -354,7 +354,7 @@ pub struct JevCallStats {
     pub http_status: Option<u16>,
     pub success: bool,
     pub error_class: Option<String>,
-    pub usage: Option<JevUsage>,
+    pub usage: Option<TokenUsage>,
 }
 
 // Diagnostic data is deliberately assembled from allowed fields. Backend debug
@@ -438,7 +438,7 @@ fn diagnostic_answer(answer: &Value) -> Value {
 }
 
 fn diagnostic_response(value: &Value) -> Value {
-    let mut projection = json!({"capture": "ranking_fields_only", "usage": jev_usage(value)});
+    let mut projection = json!({"capture": "ranking_fields_only", "usage": token_usage(value)});
     if let Some(results) = value.get("results").and_then(Value::as_array) {
         projection["results"] = json!(
             results
@@ -476,7 +476,7 @@ fn diagnostic_response(value: &Value) -> Value {
     projection
 }
 
-fn diagnostic_transport_outcome(result: &Result<Value>, calls: &[JevCallStats]) -> Value {
+fn diagnostic_transport_outcome(result: &Result<Value>, calls: &[RankCallStats]) -> Value {
     json!({
         "success": result.is_ok(),
         "calls": calls,
@@ -769,9 +769,9 @@ pub fn call_jev_observed(
     request: &Value,
     api_key: &str,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
 ) -> Result<Value> {
-    call_jev_observed_within(request, api_key, phase, observations, JEV_TIMEOUT)
+    call_jev_observed_within(request, api_key, phase, observations, RANK_TIMEOUT)
 }
 
 /// As `call_jev_observed`, for a caller that can do without the provider
@@ -781,7 +781,7 @@ pub fn call_jev_observed_within(
     request: &Value,
     api_key: &str,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
     timeout: Duration,
 ) -> Result<Value> {
     let _span = diagnostics::span("ranking.transport", || {
@@ -804,7 +804,7 @@ fn send_observed(
     request: &Value,
     api_key: &str,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
     timeout: Duration,
 ) -> Result<Value> {
     let base = env_value("TYPESAFE_BASE_URL").unwrap_or_else(|| "https://api.typesafe.ai".into());
@@ -841,7 +841,7 @@ fn send_observed(
     {
         Ok(client) => client,
         Err(error) => {
-            observations.push(JevCallStats {
+            observations.push(RankCallStats {
                 phase: phase.into(),
                 duration_ns: started.elapsed().as_nanos() as u64,
                 request_bytes,
@@ -866,7 +866,7 @@ fn send_observed(
     {
         Ok(response) => response,
         Err(error) => {
-            observations.push(JevCallStats {
+            observations.push(RankCallStats {
                 phase: phase.into(),
                 duration_ns: started.elapsed().as_nanos() as u64,
                 request_bytes,
@@ -891,7 +891,7 @@ fn send_observed(
     let bytes = match response.bytes() {
         Ok(bytes) => bytes,
         Err(error) => {
-            observations.push(JevCallStats {
+            observations.push(RankCallStats {
                 phase: phase.into(),
                 duration_ns: started.elapsed().as_nanos() as u64,
                 request_bytes,
@@ -920,7 +920,7 @@ fn send_observed(
         })
     });
     if !status.is_success() {
-        observations.push(JevCallStats {
+        observations.push(RankCallStats {
             phase: phase.into(),
             duration_ns: started.elapsed().as_nanos() as u64,
             request_bytes,
@@ -938,7 +938,7 @@ fn send_observed(
     let value: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(error) => {
-            observations.push(JevCallStats {
+            observations.push(RankCallStats {
                 phase: phase.into(),
                 duration_ns: started.elapsed().as_nanos() as u64,
                 request_bytes,
@@ -951,7 +951,7 @@ fn send_observed(
             return Err(error).context("Jev returned invalid JSON.");
         }
     };
-    observations.push(JevCallStats {
+    observations.push(RankCallStats {
         phase: phase.into(),
         duration_ns: started.elapsed().as_nanos() as u64,
         request_bytes,
@@ -959,7 +959,7 @@ fn send_observed(
         http_status: Some(status.as_u16()),
         success: true,
         error_class: None,
-        usage: jev_usage(&value),
+        usage: token_usage(&value),
     });
     Ok(value)
 }
@@ -970,9 +970,9 @@ fn numeric(object: &Map<String, Value>, names: &[&str]) -> Option<u64> {
         .find_map(|name| object.get(*name).and_then(Value::as_u64))
 }
 
-fn jev_usage(value: &Value) -> Option<JevUsage> {
+fn token_usage(value: &Value) -> Option<TokenUsage> {
     let usage = value.get("usage")?.as_object()?;
-    let result = JevUsage {
+    let result = TokenUsage {
         input_tokens: numeric(usage, &["input_tokens", "inputTokens", "prompt_tokens"]),
         output_tokens: numeric(
             usage,
@@ -1023,13 +1023,13 @@ pub fn rank_items_with_stats(
     input: &[RankItem],
     options: &RankOptions,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
 ) -> Result<ItemRanking> {
     let _span = diagnostics::span("ranking", || {
         json!({
             "question": question, "candidates": input,
             "intent": options.intent.name(), "phase": phase,
-            "limit": options.limit, "noReranker": options.no_jev,
+            "limit": options.limit, "noReranker": options.offline,
             "timeoutMs": options.timeout.as_millis(),
         })
     });
@@ -1055,7 +1055,7 @@ fn rank_items_with_stats_inner(
     input: &[RankItem],
     options: &RankOptions,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
 ) -> Result<ItemRanking> {
     if trim(question).is_empty() {
         bail!("A non-empty question is required.");
@@ -1064,7 +1064,7 @@ fn rank_items_with_stats_inner(
     if !(1..=MAX_ITEMS).contains(&options.limit) {
         bail!("limit must be between 1 and {}.", MAX_ITEMS);
     }
-    if options.no_jev {
+    if options.offline {
         diagnostics::event("ranking.policy", || {
             json!({
                 "backend": "input", "reason": "reranker_disabled",
@@ -1272,7 +1272,7 @@ fn rank_with_api(
     items: &[RankItem],
     options: &RankOptions,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
     api: &ApiBackend,
 ) -> Result<ItemRanking> {
     let request = api_request(question, items, options.intent, phase, api.model.as_deref());
@@ -1333,7 +1333,7 @@ fn send_api(
     url: &str,
     api_key: Option<&str>,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
     timeout: Duration,
 ) -> Result<Value> {
     let _span = diagnostics::span("ranking.transport", || {
@@ -1363,14 +1363,14 @@ fn send_api_inner(
     url: &str,
     api_key: Option<&str>,
     phase: &str,
-    observations: &mut Vec<JevCallStats>,
+    observations: &mut Vec<RankCallStats>,
     timeout: Duration,
 ) -> Result<Value> {
     let request_bytes = serde_json::to_vec(request)?.len();
     let started = Instant::now();
     let failed =
-        |observations: &mut Vec<JevCallStats>, status: Option<u16>, bytes: usize, class: &str| {
-            observations.push(JevCallStats {
+        |observations: &mut Vec<RankCallStats>, status: Option<u16>, bytes: usize, class: &str| {
+            observations.push(RankCallStats {
                 phase: phase.into(),
                 duration_ns: started.elapsed().as_nanos() as u64,
                 request_bytes,
@@ -1461,7 +1461,7 @@ fn send_api_inner(
             return Err(error).context("The reranker returned invalid JSON.");
         }
     };
-    observations.push(JevCallStats {
+    observations.push(RankCallStats {
         phase: phase.into(),
         duration_ns: started.elapsed().as_nanos() as u64,
         request_bytes,
@@ -1469,7 +1469,7 @@ fn send_api_inner(
         http_status: Some(status.as_u16()),
         success: true,
         error_class: None,
-        usage: jev_usage(&value),
+        usage: token_usage(&value),
     });
     Ok(value)
 }
@@ -1624,8 +1624,8 @@ mod tests {
 
     #[test]
     fn diagnostic_transport_failure_has_metadata_without_error_text() {
-        use super::{JevCallStats, diagnostic_transport_outcome};
-        let calls = vec![JevCallStats {
+        use super::{RankCallStats, diagnostic_transport_outcome};
+        let calls = vec![RankCallStats {
             phase: "shortlist".into(),
             duration_ns: 123,
             request_bytes: 456,
@@ -2204,7 +2204,7 @@ mod tests {
     #[test]
     fn local_baseline_and_validation_order() {
         let opts = RankOptions {
-            no_jev: true,
+            offline: true,
             limit: 1,
             ..Default::default()
         };

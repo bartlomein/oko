@@ -7,7 +7,7 @@ mod setup;
 mod update;
 
 use anyhow::{Context, Result, bail};
-use oko::ranking::{self, JevCallStats};
+use oko::ranking::{self, RankCallStats};
 use oko::{RankOptions, RankingIntent, parse_items, rank_items, search};
 use serde::Serialize;
 use serde_json::json;
@@ -19,7 +19,7 @@ const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|all] [-
 struct Arguments {
     question: String,
     json: bool,
-    no_jev: bool,
+    offline: bool,
     input: Option<String>,
     intent: RankingIntent,
     deep: bool,
@@ -43,7 +43,7 @@ fn parse_arguments(args: &[String]) -> Result<Arguments> {
     let mut parsed = Arguments {
         question: String::new(),
         json: false,
-        no_jev: false,
+        offline: false,
         input: None,
         deep: false,
         max_steps: None,
@@ -93,7 +93,7 @@ fn parse_arguments(args: &[String]) -> Result<Arguments> {
                 parsed.max_steps = Some(steps);
             }
             "--json" => parsed.json = true,
-            "--no-jev" => parsed.no_jev = true,
+            "--no-jev" => parsed.offline = true,
             "--input" if command == "rank" => {
                 if parsed.input.is_some()
                     || args
@@ -120,10 +120,10 @@ fn parse_arguments(args: &[String]) -> Result<Arguments> {
     if parsed.max_steps.is_some() && !parsed.deep {
         bail!("--max-steps requires --deep.");
     }
-    if parsed.deep && parsed.no_jev {
+    if parsed.deep && parsed.offline {
         bail!("--deep uses Jev and cannot be combined with --no-jev.");
     }
-    if parsed.deep && !parsed.no_jev && !oko::ranking::Backend::from_env()?.needs_typesafe_key() {
+    if parsed.deep && !parsed.offline && !oko::ranking::Backend::from_env()?.needs_typesafe_key() {
         bail!("--deep uses Jev; set OKO_RERANKER=jev to investigate.");
     }
     Ok(parsed)
@@ -218,7 +218,9 @@ pub(crate) struct CodeRankingStats {
     /// for a caller that has room to show them as lower-confidence matches.
     #[serde(skip)]
     pub runners_up: Vec<CodeResult>,
-    pub jev_calls: Vec<JevCallStats>,
+    /// Every request made to the reranker for this search.
+    #[serde(rename = "jevCalls")]
+    pub rank_calls: Vec<RankCallStats>,
     /// `score` when this reranker's final order is by score alone rather than
     /// shown excerpts first (`FinalOrder::shown_first`); absent for Jev.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,7 +262,7 @@ fn lexical_candidates(chunks: &[search::Chunk]) -> Vec<CandidateScore> {
 /// A provider that is slow, unreachable, or overloaded says nothing about the
 /// request, so keyword order can stand in. Rejections such as a bad key or a
 /// malformed request must still reach the operator.
-fn provider_unavailable(calls: &[JevCallStats]) -> Option<&'static str> {
+fn provider_unavailable(calls: &[RankCallStats]) -> Option<&'static str> {
     let last = calls.last().filter(|call| !call.success)?;
     match (last.error_class.as_deref()?, last.http_status) {
         ("timeout", _) => Some("timeout"),
@@ -346,7 +348,7 @@ fn judge_beside(
     intent: RankingIntent,
     timeout: std::time::Duration,
     phase: &'static str,
-) -> (Vec<(usize, f64)>, Vec<JevCallStats>) {
+) -> (Vec<(usize, f64)>, Vec<RankCallStats>) {
     let _trace = oko::diagnostics::span("ranking.beside", || {
         json!({
             "phase": phase, "question": question, "intent": intent.name(),
@@ -371,7 +373,7 @@ fn judge_beside(
                 &RankOptions {
                     api_key: key.map(str::to_owned),
                     limit: ranking::MAX_ITEMS,
-                    no_jev: false,
+                    offline: false,
                     intent,
                     timeout,
                 },
@@ -415,7 +417,8 @@ fn lexical_results(chunks: &[search::Chunk]) -> Vec<CodeResult> {
 pub(crate) enum Reranker {
     /// Keyword order only (`--no-jev`).
     Lexical,
-    Jev {
+    /// The configured reranker judges the shortlist.
+    Model {
         key: Option<String>,
         /// How long to wait for each request before ranking by keywords
         /// instead. `None` waits the default timeout and reports provider
@@ -438,7 +441,7 @@ pub(crate) fn rank_code_with_stats(
     let _trace = oko::diagnostics::span("ranking.code", || {
         let (lexical, patience, recover) = match &reranker {
             Reranker::Lexical => (true, None, false),
-            Reranker::Jev {
+            Reranker::Model {
                 patience, recover, ..
             } => (false, *patience, *recover),
         };
@@ -468,15 +471,15 @@ fn rank_code_with_stats_inner(
     intent: RankingIntent,
     further: impl FnOnce() -> Result<Further>,
 ) -> Result<(Vec<CodeResult>, CodeRankingStats)> {
-    let (no_jev, key, patience, recover) = match reranker {
+    let (offline, key, patience, recover) = match reranker {
         Reranker::Lexical => (true, None, None, false),
-        Reranker::Jev {
+        Reranker::Model {
             key,
             patience,
             recover,
         } => (false, key, patience, recover),
     };
-    if !no_jev
+    if !offline
         && key
             .as_deref()
             .is_none_or(|key| config::trim(key).is_empty())
@@ -490,7 +493,7 @@ fn rank_code_with_stats_inner(
         shortlisted_candidates: chunks.len(),
         ..Default::default()
     };
-    let scored: Vec<(search::Chunk, f64)> = if no_jev {
+    let scored: Vec<(search::Chunk, f64)> = if offline {
         oko::diagnostics::event("ranking.code.branch", || json!({"branch": "lexical"}));
         stats.candidates = lexical_candidates(chunks);
         chunks
@@ -509,7 +512,7 @@ fn rank_code_with_stats_inner(
         }
         stats.preview_ms = preview_started.elapsed().as_millis() as u64;
         let rerank_started = Instant::now();
-        let timeout = patience.unwrap_or(ranking::JEV_TIMEOUT);
+        let timeout = patience.unwrap_or(ranking::RANK_TIMEOUT);
         let further = further()?;
         oko::diagnostics::event("ranking.code.inputs", || {
             json!({
@@ -555,12 +558,12 @@ fn rank_code_with_stats_inner(
                 &RankOptions {
                     api_key: key.map(str::to_owned),
                     limit: ranking::MAX_ITEMS,
-                    no_jev: false,
+                    offline: false,
                     intent,
                     timeout,
                 },
                 "normal",
-                &mut stats.jev_calls,
+                &mut stats.rank_calls,
             );
             let join = |handle: std::thread::ScopedJoinHandle<'_, _>| {
                 handle.join().expect("ranking thread")
@@ -570,26 +573,26 @@ fn rank_code_with_stats_inner(
         let [(connected, connected_calls), (keywords, keyword_calls)] = beside;
         // Ahead of the shortlist's call: whether Jev was reachable is read from the last one.
         stats
-            .jev_calls
+            .rank_calls
             .splice(0..0, connected_calls.into_iter().chain(keyword_calls));
         let ranking = match first {
             Ok(ranking) => ranking,
             Err(error) => {
                 stats.rerank_ms = rerank_started.elapsed().as_millis() as u64;
                 stats.attempts = 1;
-                let Some(reason) = patience.and(provider_unavailable(&stats.jev_calls)) else {
+                let Some(reason) = patience.and(provider_unavailable(&stats.rank_calls)) else {
                     oko::diagnostics::event("ranking.code.fallback", || {
                         json!({
                             "allowed": false, "patienceEnabled": patience.is_some(),
-                            "providerUnavailable": provider_unavailable(&stats.jev_calls),
-                            "calls": stats.jev_calls,
+                            "providerUnavailable": provider_unavailable(&stats.rank_calls),
+                            "calls": stats.rank_calls,
                         })
                     });
                     return Err(error);
                 };
                 oko::diagnostics::event("ranking.code.fallback", || {
                     json!({
-                        "allowed": true, "reason": reason, "selected": "lexical", "calls": stats.jev_calls,
+                        "allowed": true, "reason": reason, "selected": "lexical", "calls": stats.rank_calls,
                     })
                 });
                 stats.lexical_fallback = Some(reason);
@@ -684,12 +687,12 @@ fn rank_code_with_stats_inner(
                     &RankOptions {
                         api_key: key,
                         limit: ranking::MAX_ITEMS,
-                        no_jev: false,
+                        offline: false,
                         intent,
                         timeout,
                     },
                     "recovery",
-                    &mut stats.jev_calls,
+                    &mut stats.rank_calls,
                 );
                 stats.rerank_ms += started.elapsed().as_millis() as u64;
                 stats.attempts += 1;
@@ -699,13 +702,13 @@ fn rank_code_with_stats_inner(
                     // order must not overrule that, so the miss stands.
                     Err(_)
                         if patience
-                            .and(provider_unavailable(&stats.jev_calls))
+                            .and(provider_unavailable(&stats.rank_calls))
                             .is_some() =>
                     {
                         oko::diagnostics::event("ranking.code.recovery_failed", || {
                             json!({
-                                "reason": provider_unavailable(&stats.jev_calls),
-                                "policy": "keep_primary_irrelevant_result", "calls": stats.jev_calls,
+                                "reason": provider_unavailable(&stats.rank_calls),
+                                "policy": "keep_primary_irrelevant_result", "calls": stats.rank_calls,
                             })
                         });
                         return Ok((Vec::new(), stats));
@@ -713,7 +716,7 @@ fn rank_code_with_stats_inner(
                     Err(error) => {
                         oko::diagnostics::event("ranking.code.recovery_failed", || {
                             json!({
-                                "policy": "propagate_error", "calls": stats.jev_calls,
+                                "policy": "propagate_error", "calls": stats.rank_calls,
                             })
                         });
                         return Err(error);
@@ -850,7 +853,7 @@ fn run() -> Result<()> {
         return oko::jev_log::run(&args[1..]);
     }
     let parsed = parse_arguments(&args).map_err(|error| anyhow::anyhow!("{error}\n\n{USAGE}"))?;
-    let key = if parsed.no_jev { None } else { api_key(&cwd)? };
+    let key = if parsed.offline { None } else { api_key(&cwd)? };
     if let Some(input) = parsed.input {
         let items = read_items(&cwd.join(input))?;
         let ranking = rank_items(
@@ -858,7 +861,7 @@ fn run() -> Result<()> {
             &items,
             &RankOptions {
                 api_key: key,
-                no_jev: parsed.no_jev,
+                offline: parsed.offline,
                 intent: parsed.intent,
                 ..Default::default()
             },
@@ -949,12 +952,12 @@ fn run() -> Result<()> {
             }));
             eprintln!(
                 "Investigation: {} steps, {} Jev calls, stopped: {}",
-                run.steps, run.jev_calls, run.stop_reason
+                run.steps, run.rank_calls, run.stop_reason
             );
             investigation = Some(metadata);
             (results, retrieval)
         } else {
-            let shortlist = if parsed.no_jev {
+            let shortlist = if parsed.offline {
                 snapshot.rank(&parsed.question)
             } else {
                 snapshot.rank_with_intent(&parsed.question, parsed.intent)
@@ -1000,10 +1003,10 @@ fn run() -> Result<()> {
                 &parsed.question,
                 &shortlist,
                 snapshot.chunks(),
-                if parsed.no_jev {
+                if parsed.offline {
                     Reranker::Lexical
                 } else {
-                    Reranker::Jev {
+                    Reranker::Model {
                         key,
                         patience: None,
                         recover: true,
@@ -1022,11 +1025,11 @@ fn run() -> Result<()> {
             (results, Some(serde_json::to_value(stats)?))
         };
         let notice = "Lexical-only ranking requested via --no-jev.";
-        if parsed.no_jev {
+        if parsed.offline {
             eprintln!("Notice: {notice}");
         }
         if parsed.json {
-            let mut output = serde_json::json!({"question": parsed.question, "ranking": if parsed.no_jev { "lexical" } else { "jev" }, "reranker": if parsed.no_jev { None } else { oko::ranking::Backend::from_env().ok().map(|backend| backend.name()) }, "results": results});
+            let mut output = serde_json::json!({"question": parsed.question, "ranking": if parsed.offline { "lexical" } else { "jev" }, "reranker": if parsed.offline { None } else { oko::ranking::Backend::from_env().ok().map(|backend| backend.name()) }, "results": results});
             output["cache"] = serde_json::to_value(workspace.timings)?;
             if let Some(metadata) = investigation {
                 output["investigation"] = metadata;
@@ -1038,14 +1041,14 @@ fn run() -> Result<()> {
                 "totalWallNs": command_started.elapsed().as_nanos() as u64,
                 "totalMs": command_started.elapsed().as_millis() as u64,
             });
-            if parsed.no_jev {
+            if parsed.offline {
                 output["notice"] = notice.into();
             }
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
             println!(
                 "Ranking: {}\nQuestion: {}\n",
-                if parsed.no_jev {
+                if parsed.offline {
                     "lexical-only (--no-jev)"
                 } else {
                     "jev"
@@ -1142,7 +1145,7 @@ mod tests {
         assert!(
             parse_arguments(&args(&["rank", "--input", "a", "q", "--no-jev"]))
                 .unwrap()
-                .no_jev
+                .offline
         );
     }
     #[test]

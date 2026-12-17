@@ -21,7 +21,8 @@ pub struct Finding {
 pub struct Investigation {
     pub results: Vec<Finding>,
     pub steps: usize,
-    pub jev_calls: usize,
+    #[serde(rename = "jevCalls")]
+    pub rank_calls: usize,
     pub stop_reason: String,
     pub complete: bool,
     pub trace: Vec<Step>,
@@ -372,7 +373,7 @@ fn investigate_prepared_with(
     Ok(Investigation {
         results: findings,
         steps: trace.len(),
-        jev_calls: calls,
+        rank_calls: calls,
         stop_reason: stop_reason.into(),
         complete,
         trace,
@@ -545,7 +546,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(expected.jev_calls > 1, "exercise follow-up searches");
+        assert!(expected.rank_calls > 1, "exercise follow-up searches");
 
         // A request uses its captured contents even if a file changes while
         // the agent/provider is working. The next load discovers this edit.
@@ -629,7 +630,7 @@ mod tests {
         .unwrap();
         assert_eq!(result.results[0].chunk.path, "src/utils.rs");
         assert_eq!(result.steps, 2);
-        assert_eq!(result.jev_calls, 4);
+        assert_eq!(result.rank_calls, 4);
         assert_eq!(calls, 4);
         assert_eq!(result.stop_reason, "model_finished");
         assert!(result.complete);
@@ -645,7 +646,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.steps, 1);
-        assert_eq!(result.jev_calls, 1);
+        assert_eq!(result.rank_calls, 1);
         assert_eq!(result.stop_reason, "step_limit");
         assert!(!result.complete);
         assert!(
@@ -665,7 +666,7 @@ mod tests {
             panic!("unexpected API call")
         })
         .unwrap();
-        assert_eq!(result.jev_calls, 0);
+        assert_eq!(result.rank_calls, 0);
         assert_eq!(result.stop_reason, "actions_exhausted");
         assert!(!result.complete);
     }
