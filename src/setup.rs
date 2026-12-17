@@ -1231,237 +1231,35 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     let source = env::current_exe()?.canonicalize()?;
     let rg_source = ripgrep(&source)?;
     let wants = |client| options.clients.contains(&client);
-    // Refuse project configuration redirected through a symlink.
-    let config_dir = options.root.join(".codex");
-    if wants(Client::Codex)
-        && let Ok(meta) = fs::symlink_metadata(&config_dir)
-        && (meta.file_type().is_symlink() || !meta.is_dir())
-    {
-        bail!("Project .codex must be a real directory");
-    }
-    if wants(Client::Cursor)
-        && let Ok(meta) = fs::symlink_metadata(options.root.join(".cursor"))
-        && (meta.file_type().is_symlink() || !meta.is_dir())
-    {
-        bail!("Project .cursor must be a real directory");
-    }
-    if wants(Client::Pi) {
-        for relative in [".pi", ".pi/extensions"] {
-            if let Ok(meta) = fs::symlink_metadata(options.root.join(relative))
-                && (meta.file_type().is_symlink() || !meta.is_dir())
-            {
-                bail!("Project {relative} must be a real directory");
-            }
-        }
-    }
+    refuse_redirected_dirs(&options)?;
     fs::create_dir_all(&options.install)?;
     let install = options.install.canonicalize()?;
     let executable = install.join(executable_name("oko"));
     let rg = install.join(executable_name("rg"));
-    let mut edits = Vec::new();
-    let mut ignored = Vec::new();
+    let target = Target {
+        options: &options,
+        executable: &executable,
+        rg: &rg,
+    };
+    let mut plan = Plan::default();
     if wants(Client::Codex) {
-        let path = config_dir.join("config.toml");
-        let before = text(&path)?;
-        let after = config(
-            before.as_deref().unwrap_or(""),
-            &executable,
-            &options.root,
-            &rg,
-            options.offline,
-            options.hooks && options.prefetch,
-        )?;
-        edits.push(Edit {
-            path,
-            before,
-            after,
-        });
-        ignored.push((
-            "/.codex/config.toml",
-            "# Oko: machine-local Codex connection",
-        ));
+        codex_edits(&target, &mut plan)?;
     }
-    let mut shared_opencode = false;
-    // Setup's own OpenCode prompt hook, removed when prefetch is turned off.
-    let mut stale_plugins = Vec::new();
-    if wants(Client::OpenCode) {
-        if options.root.join("opencode.jsonc").exists() {
-            bail!(
-                "This project uses opencode.jsonc, which setup does not edit. Add the entry from docs/clients.md by hand, or run setup for the other tools with --client."
-            );
-        }
-        let path = options.root.join("opencode.json");
-        let before = text(&path)?;
-        let after = opencode(
-            before.as_deref().unwrap_or(""),
-            &executable,
-            &options.root,
-            &rg,
-            options.offline,
-        )?;
-        // A file that was already here may be shared; only a new one is ignored.
-        if before.is_none() {
-            ignored.push(("/opencode.json", "# Oko: machine-local OpenCode connection"));
-        } else {
-            shared_opencode = before.as_deref() != Some(&after);
-        }
-        edits.push(Edit {
-            path,
-            before,
-            after,
-        });
-        let plugin = options.root.join(OPENCODE_PLUGIN_PATH);
-        let existing = text(&plugin)?;
-        let managed = existing
-            .as_deref()
-            .is_some_and(|text| text.starts_with(OPENCODE_PLUGIN_MARKER));
-        if options.hooks && options.prefetch {
-            if existing.is_some() && !managed {
-                bail!(
-                    "{OPENCODE_PLUGIN_PATH} exists and was not written by setup; rename it or run setup with --no-prefetch."
-                );
-            }
-            edits.push(Edit {
-                path: plugin,
-                before: existing,
-                after: plugin_source(
-                    OPENCODE_PLUGIN,
-                    &executable,
-                    &options.root,
-                    &rg,
-                    options.offline,
-                )?,
-            });
-            ignored.push((
-                "/.opencode/plugins/oko-prefetch.js",
-                "# Oko: machine-local prompt hook for OpenCode",
-            ));
-        } else if managed {
-            stale_plugins.push(plugin);
-        }
-    }
-    let mut shared_pi = false;
-    if wants(Client::Pi) {
-        let path = options.root.join(".pi/mcp.json");
-        let before = text(&path)?;
-        let after = pi_config(
-            before.as_deref().unwrap_or(""),
-            &executable,
-            &options.root,
-            &rg,
-            options.offline,
-        )?;
-        if before.is_none() {
-            ignored.push(("/.pi/mcp.json", "# Oko: machine-local Pi connection"));
-        } else {
-            shared_pi = before.as_deref() != Some(&after);
-        }
-        edits.push(Edit {
-            path,
-            before,
-            after,
-        });
-        let plugin = options.root.join(PI_PLUGIN_PATH);
-        let existing = text(&plugin)?;
-        let managed = existing
-            .as_deref()
-            .is_some_and(|text| text.starts_with(PI_PLUGIN_MARKER));
-        if options.hooks && options.prefetch {
-            if existing.is_some() && !managed {
-                bail!(
-                    "{PI_PLUGIN_PATH} exists and was not written by setup; rename it or run setup with --no-prefetch."
-                );
-            }
-            edits.push(Edit {
-                path: plugin,
-                before: existing,
-                after: plugin_source(PI_PLUGIN, &executable, &options.root, &rg, options.offline)?,
-            });
-            ignored.push((
-                "/.pi/extensions/oko-prefetch.js",
-                "# Oko: machine-local prompt hook for Pi",
-            ));
-        } else if managed {
-            stale_plugins.push(plugin);
-        }
-    }
-    let mut shared_cursor = false;
-    if wants(Client::Cursor) {
-        let path = options.root.join(".cursor/mcp.json");
-        let before = text(&path)?;
-        let after = cursor_config(
-            before.as_deref().unwrap_or(""),
-            &executable,
-            &options.root,
-            &rg,
-            options.offline,
-        )?;
-        if before.is_none() {
-            ignored.push((
-                "/.cursor/mcp.json",
-                "# Oko: machine-local Cursor connection",
-            ));
-        } else {
-            shared_cursor = before.as_deref() != Some(&after);
-        }
-        edits.push(Edit {
-            path,
-            before,
-            after,
-        });
-        let path = options.root.join(".cursor/hooks.json");
-        let before = text(&path)?;
-        if let Some(after) = cursor_hooks(
-            before.as_deref().unwrap_or(""),
-            &executable,
-            &options.root,
-            options.offline,
-            options.hooks && options.prefetch,
-        )? {
-            if before.is_none() {
-                ignored.push((
-                    "/.cursor/hooks.json",
-                    "# Oko: machine-local prompt hook for Cursor",
-                ));
-            } else {
-                shared_cursor = true;
-            }
-            edits.push(Edit {
-                path,
-                before,
-                after,
-            });
-        }
-        let rule = options.root.join(CURSOR_RULE_PATH);
-        let existing = text(&rule)?;
-        let managed = existing
-            .as_deref()
-            .is_some_and(|text| text.contains(CURSOR_RULE_MARKER));
-        if options.hooks && options.prefetch && options.instructions {
-            if existing.is_some() && !managed {
-                bail!(
-                    "{CURSOR_RULE_PATH} exists and was not written by setup; rename it or run setup with --no-prefetch."
-                );
-            }
-            // Like the guidance, it names no path on this machine and can be shared.
-            edits.push(Edit {
-                path: rule,
-                before: existing,
-                after: CURSOR_RULE.into(),
-            });
-        } else if managed {
-            stale_plugins.push(rule);
-        }
-        // The rule names no path on this machine, so the file can be shared.
-        let path = options.root.join(".cursor/cli.json");
-        let before = text(&path)?;
-        let after = cursor_permissions(before.as_deref().unwrap_or(""))?;
-        edits.push(Edit {
-            path,
-            before,
-            after,
-        });
-    }
+    let shared_opencode = if wants(Client::OpenCode) {
+        opencode_edits(&target, &mut plan)?
+    } else {
+        false
+    };
+    let shared_pi = if wants(Client::Pi) {
+        pi_edits(&target, &mut plan)?
+    } else {
+        false
+    };
+    let shared_cursor = if wants(Client::Cursor) {
+        cursor_edits(&target, &mut plan)?
+    } else {
+        false
+    };
     let claude = if wants(Client::Claude) {
         let claude = Claude::find(&options.root)?;
         let replace = claude.existing()?;
@@ -1470,80 +1268,13 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
         None
     };
     if wants(Client::Claude) && options.hooks {
-        let path = options.root.join(".claude").join("settings.local.json");
-        let before = text(&path)?;
-        let after = claude_settings(
-            before.as_deref().unwrap_or(""),
-            &executable,
-            options.prefetch,
-        )?;
-        edits.push(Edit {
-            path,
-            before,
-            after,
-        });
-        ignored.push((
-            "/.claude/settings.local.json",
-            "# Oko: machine-local Claude Code hooks and permissions",
-        ));
+        claude_settings_edit(&target, &mut plan)?;
     }
     if options.instructions {
-        // Codex, OpenCode, Pi and Cursor read AGENTS.md; Claude Code reads CLAUDE.md, which
-        // may itself import AGENTS.md.
-        let agents = options.root.join("AGENTS.md");
-        let mut paths = Vec::new();
-        for client in &options.clients {
-            let path = match client {
-                Client::Codex | Client::Pi if options.root.join("AGENTS.override.md").exists() => {
-                    options.root.join("AGENTS.override.md")
-                }
-                Client::Claude => {
-                    let own = instruction_file(&options.root, options.root.join("CLAUDE.md"))?;
-                    if text(&own)?.is_some_and(|text| text.contains("@AGENTS.md")) {
-                        agents.clone()
-                    } else {
-                        own
-                    }
-                }
-                _ => agents.clone(),
-            };
-            // A linked CLAUDE.md and AGENTS.md are one file and get one section.
-            let path = instruction_file(&options.root, path)?;
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        for path in paths {
-            let before = text(&path)?;
-            let after = instructions(before.as_deref().unwrap_or(""), options.offline)?;
-            edits.push(Edit {
-                path,
-                before,
-                after,
-            });
-        }
+        instruction_edits(&options, &mut plan.edits)?;
     }
-    let ignore_path = options.root.join(".gitignore");
-    let original = text(&ignore_path)?;
-    let mut updated = original.clone().unwrap_or_default();
-    ignored.push(("/.env", ""));
-    for (entry, comment) in ignored {
-        if updated.lines().any(|line| line == entry) {
-            continue;
-        }
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
-        }
-        if !comment.is_empty() {
-            updated.push_str(&format!("\n{comment}\n"));
-        }
-        updated.push_str(&format!("{entry}\n"));
-    }
-    edits.push(Edit {
-        path: ignore_path,
-        before: original,
-        after: updated,
-    });
+    plan.edits
+        .push(gitignore_edit(&options.root, plan.ignored)?);
     let names = options
         .clients
         .iter()
@@ -1568,14 +1299,388 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     if let Some((claude, replace)) = &claude {
         claude.connect(*replace, &executable, &rg, options.offline)?;
     }
-    apply(&edits, &install.join("setup-backups"), options.quiet)?;
-    for plugin in stale_plugins {
+    apply(&plan.edits, &install.join("setup-backups"), options.quiet)?;
+    for plugin in plan.stale_plugins {
         fs::remove_file(&plugin).with_context(|| format!("Cannot remove {}", plugin.display()))?;
     }
     record_project(&install, &options)?;
     if options.quiet {
         return Ok(());
     }
+    print_summary(
+        &options,
+        &executable,
+        shared_pi,
+        shared_cursor,
+        shared_opencode,
+    );
+    Ok(())
+}
+/// What the per-client steps of `run` share: the chosen options and where the
+/// installed copies of Oko and ripgrep live.
+struct Target<'a> {
+    options: &'a Options,
+    executable: &'a Path,
+    rg: &'a Path,
+}
+/// What `run` has decided to do before anything is written: the file edits in
+/// the order they will be saved, the .gitignore entries (with their comment)
+/// and setup's own files to remove.
+#[derive(Default)]
+struct Plan {
+    edits: Vec<Edit>,
+    ignored: Vec<(&'static str, &'static str)>,
+    // Setup's own OpenCode prompt hook, removed when prefetch is turned off.
+    stale_plugins: Vec<PathBuf>,
+}
+/// Stops setup when a chosen client's project directory is a symlink or not a
+/// directory, so nothing is written outside the project.
+fn refuse_redirected_dirs(options: &Options) -> Result<()> {
+    let wants = |client| options.clients.contains(&client);
+    // Refuse project configuration redirected through a symlink.
+    let config_dir = options.root.join(".codex");
+    if wants(Client::Codex)
+        && let Ok(meta) = fs::symlink_metadata(&config_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        bail!("Project .codex must be a real directory");
+    }
+    if wants(Client::Cursor)
+        && let Ok(meta) = fs::symlink_metadata(options.root.join(".cursor"))
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        bail!("Project .cursor must be a real directory");
+    }
+    if wants(Client::Pi) {
+        for relative in [".pi", ".pi/extensions"] {
+            if let Ok(meta) = fs::symlink_metadata(options.root.join(relative))
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                bail!("Project {relative} must be a real directory");
+            }
+        }
+    }
+    Ok(())
+}
+/// Plans the Codex edit: the server entry and prompt hook in .codex/config.toml.
+fn codex_edits(target: &Target, plan: &mut Plan) -> Result<()> {
+    let options = target.options;
+    let config_dir = options.root.join(".codex");
+    let path = config_dir.join("config.toml");
+    let before = text(&path)?;
+    let after = config(
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        &options.root,
+        target.rg,
+        options.offline,
+        options.hooks && options.prefetch,
+    )?;
+    plan.edits.push(Edit {
+        path,
+        before,
+        after,
+    });
+    plan.ignored.push((
+        "/.codex/config.toml",
+        "# Oko: machine-local Codex connection",
+    ));
+    Ok(())
+}
+/// Plans the OpenCode edits: opencode.json and the prompt-hook plugin. Returns
+/// whether an opencode.json that was already there is changed.
+fn opencode_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
+    let options = target.options;
+    let mut shared_opencode = false;
+    if options.root.join("opencode.jsonc").exists() {
+        bail!(
+            "This project uses opencode.jsonc, which setup does not edit. Add the entry from docs/clients.md by hand, or run setup for the other tools with --client."
+        );
+    }
+    let path = options.root.join("opencode.json");
+    let before = text(&path)?;
+    let after = opencode(
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        &options.root,
+        target.rg,
+        options.offline,
+    )?;
+    // A file that was already here may be shared; only a new one is ignored.
+    if before.is_none() {
+        plan.ignored
+            .push(("/opencode.json", "# Oko: machine-local OpenCode connection"));
+    } else {
+        shared_opencode = before.as_deref() != Some(&after);
+    }
+    plan.edits.push(Edit {
+        path,
+        before,
+        after,
+    });
+    let plugin = options.root.join(OPENCODE_PLUGIN_PATH);
+    let existing = text(&plugin)?;
+    let managed = existing
+        .as_deref()
+        .is_some_and(|text| text.starts_with(OPENCODE_PLUGIN_MARKER));
+    if options.hooks && options.prefetch {
+        if existing.is_some() && !managed {
+            bail!(
+                "{OPENCODE_PLUGIN_PATH} exists and was not written by setup; rename it or run setup with --no-prefetch."
+            );
+        }
+        plan.edits.push(Edit {
+            path: plugin,
+            before: existing,
+            after: plugin_source(
+                OPENCODE_PLUGIN,
+                target.executable,
+                &options.root,
+                target.rg,
+                options.offline,
+            )?,
+        });
+        plan.ignored.push((
+            "/.opencode/plugins/oko-prefetch.js",
+            "# Oko: machine-local prompt hook for OpenCode",
+        ));
+    } else if managed {
+        plan.stale_plugins.push(plugin);
+    }
+    Ok(shared_opencode)
+}
+/// Plans the Pi edits: .pi/mcp.json and the prompt-hook extension. Returns
+/// whether a .pi/mcp.json that was already there is changed.
+fn pi_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
+    let options = target.options;
+    let mut shared_pi = false;
+    let path = options.root.join(".pi/mcp.json");
+    let before = text(&path)?;
+    let after = pi_config(
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        &options.root,
+        target.rg,
+        options.offline,
+    )?;
+    if before.is_none() {
+        plan.ignored
+            .push(("/.pi/mcp.json", "# Oko: machine-local Pi connection"));
+    } else {
+        shared_pi = before.as_deref() != Some(&after);
+    }
+    plan.edits.push(Edit {
+        path,
+        before,
+        after,
+    });
+    let plugin = options.root.join(PI_PLUGIN_PATH);
+    let existing = text(&plugin)?;
+    let managed = existing
+        .as_deref()
+        .is_some_and(|text| text.starts_with(PI_PLUGIN_MARKER));
+    if options.hooks && options.prefetch {
+        if existing.is_some() && !managed {
+            bail!(
+                "{PI_PLUGIN_PATH} exists and was not written by setup; rename it or run setup with --no-prefetch."
+            );
+        }
+        plan.edits.push(Edit {
+            path: plugin,
+            before: existing,
+            after: plugin_source(
+                PI_PLUGIN,
+                target.executable,
+                &options.root,
+                target.rg,
+                options.offline,
+            )?,
+        });
+        plan.ignored.push((
+            "/.pi/extensions/oko-prefetch.js",
+            "# Oko: machine-local prompt hook for Pi",
+        ));
+    } else if managed {
+        plan.stale_plugins.push(plugin);
+    }
+    Ok(shared_pi)
+}
+/// Plans the Cursor edits: mcp.json, hooks.json, the rule and cli.json under
+/// .cursor. Returns whether an mcp.json or hooks.json already there is changed.
+fn cursor_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
+    let options = target.options;
+    let mut shared_cursor = false;
+    let path = options.root.join(".cursor/mcp.json");
+    let before = text(&path)?;
+    let after = cursor_config(
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        &options.root,
+        target.rg,
+        options.offline,
+    )?;
+    if before.is_none() {
+        plan.ignored.push((
+            "/.cursor/mcp.json",
+            "# Oko: machine-local Cursor connection",
+        ));
+    } else {
+        shared_cursor = before.as_deref() != Some(&after);
+    }
+    plan.edits.push(Edit {
+        path,
+        before,
+        after,
+    });
+    let path = options.root.join(".cursor/hooks.json");
+    let before = text(&path)?;
+    if let Some(after) = cursor_hooks(
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        &options.root,
+        options.offline,
+        options.hooks && options.prefetch,
+    )? {
+        if before.is_none() {
+            plan.ignored.push((
+                "/.cursor/hooks.json",
+                "# Oko: machine-local prompt hook for Cursor",
+            ));
+        } else {
+            shared_cursor = true;
+        }
+        plan.edits.push(Edit {
+            path,
+            before,
+            after,
+        });
+    }
+    let rule = options.root.join(CURSOR_RULE_PATH);
+    let existing = text(&rule)?;
+    let managed = existing
+        .as_deref()
+        .is_some_and(|text| text.contains(CURSOR_RULE_MARKER));
+    if options.hooks && options.prefetch && options.instructions {
+        if existing.is_some() && !managed {
+            bail!(
+                "{CURSOR_RULE_PATH} exists and was not written by setup; rename it or run setup with --no-prefetch."
+            );
+        }
+        // Like the guidance, it names no path on this machine and can be shared.
+        plan.edits.push(Edit {
+            path: rule,
+            before: existing,
+            after: CURSOR_RULE.into(),
+        });
+    } else if managed {
+        plan.stale_plugins.push(rule);
+    }
+    // The rule names no path on this machine, so the file can be shared.
+    let path = options.root.join(".cursor/cli.json");
+    let before = text(&path)?;
+    let after = cursor_permissions(before.as_deref().unwrap_or(""))?;
+    plan.edits.push(Edit {
+        path,
+        before,
+        after,
+    });
+    Ok(shared_cursor)
+}
+/// Plans the Claude Code edit: hooks and the permission rule in
+/// .claude/settings.local.json.
+fn claude_settings_edit(target: &Target, plan: &mut Plan) -> Result<()> {
+    let options = target.options;
+    let path = options.root.join(".claude").join("settings.local.json");
+    let before = text(&path)?;
+    let after = claude_settings(
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        options.prefetch,
+    )?;
+    plan.edits.push(Edit {
+        path,
+        before,
+        after,
+    });
+    plan.ignored.push((
+        "/.claude/settings.local.json",
+        "# Oko: machine-local Claude Code hooks and permissions",
+    ));
+    Ok(())
+}
+/// Plans the managed search section in each instruction file the chosen
+/// clients read, one edit per distinct file.
+fn instruction_edits(options: &Options, edits: &mut Vec<Edit>) -> Result<()> {
+    // Codex, OpenCode, Pi and Cursor read AGENTS.md; Claude Code reads CLAUDE.md, which
+    // may itself import AGENTS.md.
+    let agents = options.root.join("AGENTS.md");
+    let mut paths = Vec::new();
+    for client in &options.clients {
+        let path = match client {
+            Client::Codex | Client::Pi if options.root.join("AGENTS.override.md").exists() => {
+                options.root.join("AGENTS.override.md")
+            }
+            Client::Claude => {
+                let own = instruction_file(&options.root, options.root.join("CLAUDE.md"))?;
+                if text(&own)?.is_some_and(|text| text.contains("@AGENTS.md")) {
+                    agents.clone()
+                } else {
+                    own
+                }
+            }
+            _ => agents.clone(),
+        };
+        // A linked CLAUDE.md and AGENTS.md are one file and get one section.
+        let path = instruction_file(&options.root, path)?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    for path in paths {
+        let before = text(&path)?;
+        let after = instructions(before.as_deref().unwrap_or(""), options.offline)?;
+        edits.push(Edit {
+            path,
+            before,
+            after,
+        });
+    }
+    Ok(())
+}
+/// Plans the .gitignore edit: adds /.env and each machine-local file setup
+/// creates, skipping entries that are already listed.
+fn gitignore_edit(root: &Path, mut ignored: Vec<(&'static str, &'static str)>) -> Result<Edit> {
+    let ignore_path = root.join(".gitignore");
+    let original = text(&ignore_path)?;
+    let mut updated = original.clone().unwrap_or_default();
+    ignored.push(("/.env", ""));
+    for (entry, comment) in ignored {
+        if updated.lines().any(|line| line == entry) {
+            continue;
+        }
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        if !comment.is_empty() {
+            updated.push_str(&format!("\n{comment}\n"));
+        }
+        updated.push_str(&format!("{entry}\n"));
+    }
+    Ok(Edit {
+        path: ignore_path,
+        before: original,
+        after: updated,
+    })
+}
+/// Prints what setup did and what to do next in each client, with a note for
+/// every shared file that now holds paths for this machine.
+fn print_summary(
+    options: &Options,
+    executable: &Path,
+    shared_pi: bool,
+    shared_cursor: bool,
+    shared_opencode: bool,
+) {
     println!(
         "Oko installed: {}\nMCP startup and search-tool discovery verified.",
         executable.display()
@@ -1616,7 +1721,6 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     println!(
         "Machine-specific configuration that setup created is added to .gitignore (already-tracked files remain tracked). Run setup for each project you want to connect."
     );
-    Ok(())
 }
 
 #[cfg(test)]
