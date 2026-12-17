@@ -2081,203 +2081,346 @@ fn build_packet_limited(
         let snapshot = snapshots
             .entry(chunk.path.as_str())
             .or_insert_with(|| Snapshot::with_navigation(&chunk.path, chunks, navigation));
-        // A caller-provided winner must actually match the source snapshot.
-        if chunk.start_line == 0
-            || chunk.end_line < chunk.start_line
-            || chunk.text.split('\n').count() != chunk.end_line - chunk.start_line + 1
-            || chunk
-                .text
-                .split('\n')
-                .enumerate()
-                .any(|(i, text)| snapshot.lines.get(&(chunk.start_line + i)) != Some(&text))
-        {
-            packet.truncated = true;
-            packet.omitted = true;
-            continue;
-        }
-        let focus = focus_line(chunk, terms, snapshot);
-        let focus = snapshot
-            .documented_declaration(focus, chunk.end_line)
-            .unwrap_or(focus);
-        // A pin is its own definition; a ranked section may hold several.
-        let focus = if exact_name {
-            focus
-        } else {
-            section_focus(chunk, snapshot, &asked, focus).unwrap_or(focus)
-        };
-        let primary = packet.results.is_empty();
-        // Only a chunk the ranker accepted is worth showing more of: a pin is
-        // its own definition and a runner-up was rated below the cutoff.
-        let sources = if lower_confidence || exact_name {
-            Vec::new()
-        } else {
-            vec![chunk.clone()]
-        };
-        let file_end = snapshot
-            .lines
-            .last_key_value()
-            .map(|(last, _)| *last)
-            .filter(|last| snapshot.lines.len() == *last);
-        // A runner-up earns a focused window, not a long implementation.
-        let whole = if lower_confidence {
-            EXCERPT_LINES
-        } else {
-            PRIMARY_IMPLEMENTATION_LINES
-        };
-        let proven = snapshot.containing(focus).is_some_and(|declaration| {
-            declaration.complete && declaration.end - declaration.line < whole
-        });
-        // A complete definition too long to show whole is abridged rather than
-        // windowed: its signature, the start of its body and its end; for a
-        // class, its header and one line per member. A pin is its own span.
-        let long_definition = (primary || exact_name)
-            .then(|| {
-                if exact_name {
-                    snapshot
-                        .declarations
-                        .iter()
-                        .find(|d| d.line == chunk.start_line && d.end == chunk.end_line)
-                } else {
-                    snapshot.containing(focus)
-                }
-            })
-            .flatten()
-            .filter(|d| d.complete && d.end - d.line >= whole);
-        if let Some(declaration) = long_definition
-            && let Some(context) = abridged_excerpt(
-                &chunk.path,
-                snapshot,
-                declaration,
-                navigation,
-                primary,
-                (chunk.start_line, chunk.end_line),
-            )
-        {
-            if packet
-                .results
-                .iter()
-                .any(|r| overlaps(&r.excerpt, &context))
-            {
-                continue;
-            }
-            let compact = (!primary)
-                .then(|| {
-                    excerpt(
-                        &chunk.path,
-                        snapshot,
-                        focus,
-                        (chunk.start_line, chunk.end_line),
-                        EXCERPT_LINES,
-                        false,
-                        &asked,
-                    )
-                })
-                .flatten();
-            packet.results.push(ContextMatch {
-                excerpt: context,
-                score: if score.is_finite() { *score } else { 0.0 },
-                lower_confidence,
-                exact_name,
-                tag: None,
-                parts: Vec::new(),
-                compact,
-                sources,
-                file_end,
-                seen: false,
-            });
-            continue;
-        }
-        let (limit, preserve_range) = if proven {
-            (whole, false)
-        } else if (primary || exact_name)
-            && !lower_confidence
-            && language(&chunk.path) != Language::Other
-            && chunk.end_line - chunk.start_line < PRIMARY_IMPLEMENTATION_LINES
-        {
-            // A pinned chunk is the definition's own span: keep all of it.
-            (
-                EXCERPT_LINES.max(chunk.end_line - chunk.start_line + 1),
-                true,
-            )
-        } else {
-            (EXCERPT_LINES, false)
-        };
-        let Some(mut context) = excerpt(
-            &chunk.path,
-            snapshot,
-            focus,
-            (chunk.start_line, chunk.end_line),
-            limit,
-            preserve_range,
-            &asked,
-        ) else {
-            continue;
-        };
-        // Keeping the primary ranked interval must not discard the focus
-        // window it would receive in second place. Preserve both, bounded by
-        // contiguous source and the existing implementation/response caps.
-        // Exact-name pins retain their separate definition-only semantics.
-        if primary
-            && preserve_range
-            && !exact_name
-            && let Some(window) = excerpt(
-                &chunk.path,
-                snapshot,
-                focus,
-                (chunk.start_line, chunk.end_line),
-                EXCERPT_LINES,
-                false,
-                &asked,
-            )
-        {
-            context.widen(&window, snapshot);
-        }
-        if let Some(shown) = packet
-            .results
-            .iter_mut()
-            .find(|r| overlaps(&r.excerpt, &context))
-        {
-            // An accepted match beside a narrower excerpt widens it. Dropped,
-            // the lines only it held were lost: httpx's `MultiDecoder.__init__`
-            // went missing beside its `decode` while a weaker match took the slot.
-            if !lower_confidence {
-                shown.excerpt.widen(&context, snapshot);
-                shown.sources.extend(sources);
-            }
-            continue;
-        }
-        let compact = (!primary && proven)
-            .then(|| {
-                excerpt(
-                    &chunk.path,
-                    snapshot,
-                    focus,
-                    (chunk.start_line, chunk.end_line),
-                    EXCERPT_LINES,
-                    false,
-                    &asked,
-                )
-            })
-            .flatten()
-            .filter(|window| {
-                (window.start_line, window.end_line) != (context.start_line, context.end_line)
-            });
-        packet.results.push(ContextMatch {
-            excerpt: context,
-            score: if score.is_finite() { *score } else { 0.0 },
+        let candidate = Candidate {
+            chunk,
+            score: *score,
             lower_confidence,
             exact_name,
-            tag: None,
-            parts: Vec::new(),
-            compact,
-            sources,
-            file_end,
-            seen: false,
-        });
+            snapshot,
+            asked: &asked,
+            navigation,
+        };
+        place_ranked(&mut packet, &candidate);
     }
     if let Some(navigation) = navigation {
         attach_navigation(&mut packet, &by_path, navigation, question);
     }
+    let (references, name_order) = collect_references(&packet, &snapshots, navigation, terms);
+    let mut matcher = related::Matcher::new();
+    let wanted_names = references
+        .values()
+        .flatten()
+        .filter_map(|reference| {
+            matcher.definition_name(reference, &snapshots[reference.source.path.as_str()])
+        })
+        .collect::<HashSet<_>>();
+    let mut definitions: BTreeMap<String, Vec<(String, Declaration)>> = BTreeMap::new();
+    if !references.is_empty() {
+        definitions = definitions_named(&wanted_names, &by_path, &mut snapshots);
+    }
+    add_lexical_definitions(
+        &mut packet,
+        name_order,
+        &references,
+        &definitions,
+        &mut matcher,
+        &snapshots,
+    );
+    packet.truncated |= packet.results.iter().any(|r| r.excerpt.truncated)
+        || packet.related.iter().any(|r| r.excerpt.truncated);
+    packet.fit_to_budget(PACKET_MAX_BYTES);
+    packet
+}
+
+/// One ranked chunk on its way into the packet: the chunk, how it was ranked,
+/// and the file snapshot and question it is read against.
+struct Candidate<'a, 's> {
+    chunk: &'s Chunk,
+    score: f64,
+    lower_confidence: bool,
+    exact_name: bool,
+    snapshot: &'s Snapshot<'a>,
+    asked: &'s Asked,
+    navigation: Option<&'s NavigationIndex>,
+}
+
+/// What `place_ranked` works out about a candidate before choosing its
+/// excerpt: the focus line, its place in the packet and how much may show.
+struct Placement {
+    focus: usize,
+    primary: bool,
+    whole: usize,
+    proven: bool,
+    file_end: Option<usize>,
+}
+
+/// Adds one ranked chunk to the packet's results: as an abridged long
+/// definition, or else as a window (`place_window`). A chunk that does not
+/// match its file's snapshot is counted as omitted.
+fn place_ranked(packet: &mut ContextPacket, candidate: &Candidate<'_, '_>) {
+    let &Candidate {
+        chunk,
+        lower_confidence,
+        exact_name,
+        snapshot,
+        navigation,
+        ..
+    } = candidate;
+    // A caller-provided winner must actually match the source snapshot.
+    if differs_from_snapshot(chunk, snapshot) {
+        packet.truncated = true;
+        packet.omitted = true;
+        return;
+    }
+    let focus = ranked_focus(candidate);
+    let primary = packet.results.is_empty();
+    // Only a chunk the ranker accepted is worth showing more of: a pin is
+    // its own definition and a runner-up was rated below the cutoff.
+    let sources = if lower_confidence || exact_name {
+        Vec::new()
+    } else {
+        vec![chunk.clone()]
+    };
+    let file_end = snapshot
+        .lines
+        .last_key_value()
+        .map(|(last, _)| *last)
+        .filter(|last| snapshot.lines.len() == *last);
+    // A runner-up earns a focused window, not a long implementation.
+    let whole = if lower_confidence {
+        EXCERPT_LINES
+    } else {
+        PRIMARY_IMPLEMENTATION_LINES
+    };
+    let proven = snapshot.containing(focus).is_some_and(|declaration| {
+        declaration.complete && declaration.end - declaration.line < whole
+    });
+    let placement = Placement {
+        focus,
+        primary,
+        whole,
+        proven,
+        file_end,
+    };
+    if let Some(declaration) = long_definition(candidate, &placement)
+        && let Some(context) = abridged_excerpt(
+            &chunk.path,
+            snapshot,
+            declaration,
+            navigation,
+            primary,
+            (chunk.start_line, chunk.end_line),
+        )
+    {
+        if packet
+            .results
+            .iter()
+            .any(|r| overlaps(&r.excerpt, &context))
+        {
+            return;
+        }
+        let compact = (!primary).then(|| focus_window(candidate, focus)).flatten();
+        packet
+            .results
+            .push(ranked_match(candidate, context, compact, sources, file_end));
+        return;
+    }
+    place_window(packet, candidate, &placement, sources);
+}
+
+/// Whether a ranked chunk's lines or text disagree with the snapshot of its
+/// file, so that nothing of it can be shown.
+fn differs_from_snapshot(chunk: &Chunk, snapshot: &Snapshot<'_>) -> bool {
+    chunk.start_line == 0
+        || chunk.end_line < chunk.start_line
+        || chunk.text.split('\n').count() != chunk.end_line - chunk.start_line + 1
+        || chunk
+            .text
+            .split('\n')
+            .enumerate()
+            .any(|(i, text)| snapshot.lines.get(&(chunk.start_line + i)) != Some(&text))
+}
+
+/// The line of a ranked chunk its excerpt is built around: the line that
+/// best matches the question, moved to the definition it belongs to.
+fn ranked_focus(candidate: &Candidate<'_, '_>) -> usize {
+    let &Candidate {
+        chunk,
+        exact_name,
+        snapshot,
+        asked,
+        ..
+    } = candidate;
+    let focus = focus_line(chunk, &asked.terms, snapshot);
+    let focus = snapshot
+        .documented_declaration(focus, chunk.end_line)
+        .unwrap_or(focus);
+    // A pin is its own definition; a ranked section may hold several.
+    if exact_name {
+        focus
+    } else {
+        section_focus(chunk, snapshot, asked, focus).unwrap_or(focus)
+    }
+}
+
+/// The complete definition a first or pinned candidate sits in, when it is
+/// too long to show whole.
+fn long_definition<'s>(
+    candidate: &Candidate<'_, 's>,
+    placement: &Placement,
+) -> Option<&'s Declaration> {
+    let &Candidate {
+        chunk,
+        exact_name,
+        snapshot,
+        ..
+    } = candidate;
+    let &Placement {
+        focus,
+        primary,
+        whole,
+        ..
+    } = placement;
+    // A complete definition too long to show whole is abridged rather than
+    // windowed: its signature, the start of its body and its end; for a
+    // class, its header and one line per member. A pin is its own span.
+    (primary || exact_name)
+        .then(|| {
+            if exact_name {
+                snapshot
+                    .declarations
+                    .iter()
+                    .find(|d| d.line == chunk.start_line && d.end == chunk.end_line)
+            } else {
+                snapshot.containing(focus)
+            }
+        })
+        .flatten()
+        .filter(|d| d.complete && d.end - d.line >= whole)
+}
+
+/// Adds a ranked chunk as a window of source around its focus line. A window
+/// that overlaps an excerpt already shown widens that excerpt (accepted
+/// matches only) instead of taking a slot.
+fn place_window(
+    packet: &mut ContextPacket,
+    candidate: &Candidate<'_, '_>,
+    placement: &Placement,
+    sources: Vec<Chunk>,
+) {
+    let &Candidate {
+        chunk,
+        lower_confidence,
+        exact_name,
+        snapshot,
+        asked,
+        ..
+    } = candidate;
+    let &Placement {
+        focus,
+        primary,
+        whole,
+        proven,
+        file_end,
+    } = placement;
+    let (limit, preserve_range) = if proven {
+        (whole, false)
+    } else if (primary || exact_name)
+        && !lower_confidence
+        && language(&chunk.path) != Language::Other
+        && chunk.end_line - chunk.start_line < PRIMARY_IMPLEMENTATION_LINES
+    {
+        // A pinned chunk is the definition's own span: keep all of it.
+        (
+            EXCERPT_LINES.max(chunk.end_line - chunk.start_line + 1),
+            true,
+        )
+    } else {
+        (EXCERPT_LINES, false)
+    };
+    let Some(mut context) = excerpt(
+        &chunk.path,
+        snapshot,
+        focus,
+        (chunk.start_line, chunk.end_line),
+        limit,
+        preserve_range,
+        asked,
+    ) else {
+        return;
+    };
+    // Keeping the primary ranked interval must not discard the focus
+    // window it would receive in second place. Preserve both, bounded by
+    // contiguous source and the existing implementation/response caps.
+    // Exact-name pins retain their separate definition-only semantics.
+    if primary
+        && preserve_range
+        && !exact_name
+        && let Some(window) = focus_window(candidate, focus)
+    {
+        context.widen(&window, snapshot);
+    }
+    if let Some(shown) = packet
+        .results
+        .iter_mut()
+        .find(|r| overlaps(&r.excerpt, &context))
+    {
+        // An accepted match beside a narrower excerpt widens it. Dropped,
+        // the lines only it held were lost: httpx's `MultiDecoder.__init__`
+        // went missing beside its `decode` while a weaker match took the slot.
+        if !lower_confidence {
+            shown.excerpt.widen(&context, snapshot);
+            shown.sources.extend(sources);
+        }
+        return;
+    }
+    let compact = (!primary && proven)
+        .then(|| focus_window(candidate, focus))
+        .flatten()
+        .filter(|window| {
+            (window.start_line, window.end_line) != (context.start_line, context.end_line)
+        });
+    packet
+        .results
+        .push(ranked_match(candidate, context, compact, sources, file_end));
+}
+
+/// The plain window around a candidate's focus line: what the candidate
+/// would be shown as when it has no claim to more room.
+fn focus_window(candidate: &Candidate<'_, '_>, focus: usize) -> Option<SourceExcerpt> {
+    let chunk = candidate.chunk;
+    excerpt(
+        &chunk.path,
+        candidate.snapshot,
+        focus,
+        (chunk.start_line, chunk.end_line),
+        EXCERPT_LINES,
+        false,
+        candidate.asked,
+    )
+}
+
+/// The packet entry for a candidate shown as `context`.
+fn ranked_match(
+    candidate: &Candidate<'_, '_>,
+    context: SourceExcerpt,
+    compact: Option<SourceExcerpt>,
+    sources: Vec<Chunk>,
+    file_end: Option<usize>,
+) -> ContextMatch {
+    let score = candidate.score;
+    ContextMatch {
+        excerpt: context,
+        score: if score.is_finite() { score } else { 0.0 },
+        lower_confidence: candidate.lower_confidence,
+        exact_name: candidate.exact_name,
+        tag: None,
+        parts: Vec::new(),
+        compact,
+        sources,
+        file_end,
+        seen: false,
+    }
+}
+
+/// Gathers the names the shown excerpts refer to, with up to three places
+/// each, and the order in which to look their definitions up.
+fn collect_references(
+    packet: &ContextPacket,
+    snapshots: &HashMap<&str, Snapshot<'_>>,
+    navigation: Option<&NavigationIndex>,
+    terms: &HashSet<String>,
+) -> (BTreeMap<String, Vec<related::Reference>>, Vec<String>) {
     // Prefer names that occur in the question, then their order of appearance
     // in the ranked evidence. Keep the amount of expansion work bounded.
     let mut references: BTreeMap<String, Vec<related::Reference>> = BTreeMap::new();
@@ -2305,57 +2448,70 @@ fn build_packet_limited(
     name_order.sort_by_key(|name| {
         std::cmp::Reverse(tokenize(name).iter().filter(|t| terms.contains(*t)).count())
     });
-    let mut matcher = related::Matcher::new();
-    let wanted_names = references
-        .values()
-        .flatten()
-        .filter_map(|reference| {
-            matcher.definition_name(reference, &snapshots[reference.source.path.as_str()])
-        })
-        .collect::<HashSet<_>>();
+    (references, name_order)
+}
+
+/// Finds, in every file of the corpus, the declarations whose name is one of
+/// `wanted_names`, taking a snapshot of each file that may hold one.
+fn definitions_named<'a>(
+    wanted_names: &HashSet<String>,
+    by_path: &BTreeMap<&'a str, Vec<&'a Chunk>>,
+    snapshots: &mut HashMap<&'a str, Snapshot<'a>>,
+) -> BTreeMap<String, Vec<(String, Declaration)>> {
     let mut definitions: BTreeMap<String, Vec<(String, Declaration)>> = BTreeMap::new();
-    if !references.is_empty() {
-        for (&path, chunks) in &by_path {
-            let typed = matches!(
-                path.rsplit('.').next(),
-                Some("java" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp")
-            );
-            // Cheap declaration-only prefilter. Comments and string literals
-            // can overmatch here; the full snapshot lexer validates candidates.
-            let has_definition = |chunk: &&Chunk| {
-                let named = |capture: regex::Captures<'_>| {
-                    capture
-                        .iter()
-                        .skip(1)
-                        .flatten()
-                        .any(|name| wanted_names.contains(name.as_str()))
-                };
-                patterns()
-                    .candidate_declaration
-                    .captures_iter(&chunk.text)
-                    .any(named)
-                    || (typed
-                        && patterns()
-                            .candidate_typed
-                            .captures_iter(&chunk.text)
-                            .any(named))
+    for (&path, chunks) in by_path {
+        let typed = matches!(
+            path.rsplit('.').next(),
+            Some("java" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp")
+        );
+        // Cheap declaration-only prefilter. Comments and string literals
+        // can overmatch here; the full snapshot lexer validates candidates.
+        let has_definition = |chunk: &&Chunk| {
+            let named = |capture: regex::Captures<'_>| {
+                capture
+                    .iter()
+                    .skip(1)
+                    .flatten()
+                    .any(|name| wanted_names.contains(name.as_str()))
             };
-            if language(path) == Language::Other || !chunks.iter().any(has_definition) {
-                continue;
-            }
-            let snapshot = snapshots
-                .entry(path)
-                .or_insert_with(|| Snapshot::new(path, chunks));
-            for declaration in &snapshot.declarations {
-                if wanted_names.contains(&declaration.name) {
-                    definitions
-                        .entry(declaration.name.clone())
-                        .or_default()
-                        .push((path.into(), declaration.clone()));
-                }
+            patterns()
+                .candidate_declaration
+                .captures_iter(&chunk.text)
+                .any(named)
+                || (typed
+                    && patterns()
+                        .candidate_typed
+                        .captures_iter(&chunk.text)
+                        .any(named))
+        };
+        if language(path) == Language::Other || !chunks.iter().any(has_definition) {
+            continue;
+        }
+        let snapshot = snapshots
+            .entry(path)
+            .or_insert_with(|| Snapshot::new(path, chunks));
+        for declaration in &snapshot.declarations {
+            if wanted_names.contains(&declaration.name) {
+                definitions
+                    .entry(declaration.name.clone())
+                    .or_default()
+                    .push((path.into(), declaration.clone()));
             }
         }
     }
+    definitions
+}
+
+/// Adds to the packet's related definitions, name by name in `name_order`,
+/// the definition each reference resolves to, until the limit is reached.
+fn add_lexical_definitions(
+    packet: &mut ContextPacket,
+    name_order: Vec<String>,
+    references: &BTreeMap<String, Vec<related::Reference>>,
+    definitions: &BTreeMap<String, Vec<(String, Declaration)>>,
+    matcher: &mut related::Matcher,
+    snapshots: &HashMap<&str, Snapshot<'_>>,
+) {
     for name in name_order {
         let mut selected: BTreeMap<(String, usize), (Declaration, Vec<SourceLocation>)> =
             BTreeMap::new();
@@ -2368,7 +2524,7 @@ fn build_packet_limited(
             let Some(candidates) = definitions.get(&target_name) else {
                 continue;
             };
-            if let Some((path, declaration)) = matcher.select(reference, candidates, &snapshots) {
+            if let Some((path, declaration)) = matcher.select(reference, candidates, snapshots) {
                 let (_, sources) = selected
                     .entry((path.clone(), declaration.line))
                     .or_insert_with(|| (declaration.clone(), vec![]));
@@ -2420,10 +2576,6 @@ fn build_packet_limited(
             break;
         }
     }
-    packet.truncated |= packet.results.iter().any(|r| r.excerpt.truncated)
-        || packet.related.iter().any(|r| r.excerpt.truncated);
-    packet.fit_to_budget(PACKET_MAX_BYTES);
-    packet
 }
 
 fn attach_navigation(
