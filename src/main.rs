@@ -498,23 +498,9 @@ fn rank_code_with_stats_inner(
         ..Default::default()
     };
     let scored: Vec<(search::Chunk, f64)> = if offline {
-        oko::diagnostics::event("ranking.code.branch", || json!({"branch": "lexical"}));
-        stats.candidates = lexical_candidates(chunks);
-        chunks
-            .iter()
-            .take(search::RESULT_LIMIT)
-            .map(|chunk| (chunk.clone(), chunk.lexical_score))
-            .collect()
+        lexical_scored(chunks, &mut stats)
     } else {
-        let preview_started = Instant::now();
-        let backend = oko::ranking::Backend::from_env()?;
-        let items = oko::preview::items_for(&backend, chunks, || {
-            oko::preview::ranking_previews_with_context(question, chunks, corpus, intent)
-        })?;
-        if !items.is_empty() {
-            stats.request_bytes = request_bytes(&backend, question, &items, intent)?;
-        }
-        stats.preview_ms = preview_started.elapsed().as_millis() as u64;
+        let (backend, items) = shortlist_items(question, chunks, corpus, intent, &mut stats)?;
         let rerank_started = Instant::now();
         let timeout = patience.unwrap_or(ranking::RANK_TIMEOUT);
         let further = further()?;
@@ -524,92 +510,29 @@ fn rank_code_with_stats_inner(
                 "timeoutMs": timeout.as_millis(),
             })
         });
-        let (beside_connected, beside_keywords) = (&further.connected, &further.keywords);
-        let (first, beside) = std::thread::scope(|scope| {
-            let key = key.as_deref();
-            let connected_context = oko::diagnostics::capture_context();
-            let connected = scope.spawn(move || {
-                let _context = oko::diagnostics::enter_context(connected_context);
-                // The implementation criteria exclude tests and callers by
-                // design; those are what a connection finds.
-                let intent = RankingIntent::Related;
-                judge_beside(
-                    question,
-                    beside_connected,
-                    corpus,
-                    key,
-                    intent,
-                    timeout,
-                    "connected",
-                )
-            });
-            let keywords_context = oko::diagnostics::capture_context();
-            let keywords = scope.spawn(move || {
-                let _context = oko::diagnostics::enter_context(keywords_context);
-                judge_beside(
-                    question,
-                    beside_keywords,
-                    corpus,
-                    key,
-                    intent,
-                    timeout,
-                    "further",
-                )
-            });
-            let first = ranking::rank_items_with_stats(
-                question,
-                &items,
-                &RankOptions {
-                    api_key: key.map(str::to_owned),
-                    limit: ranking::MAX_ITEMS,
-                    offline: false,
-                    intent,
-                    timeout,
-                },
-                "normal",
-                &mut stats.rank_calls,
-            );
-            let join = |handle: std::thread::ScopedJoinHandle<'_, _>| {
-                handle.join().expect("ranking thread")
-            };
-            (first, [join(connected), join(keywords)])
-        });
-        let [(connected, connected_calls), (keywords, keyword_calls)] = beside;
-        // Ahead of the shortlist's call: whether Jev was reachable is read from the last one.
-        stats
-            .rank_calls
-            .splice(0..0, connected_calls.into_iter().chain(keyword_calls));
-        let ranking = match first {
+        let run = RankRun {
+            question,
+            chunks,
+            corpus,
+            key: key.as_deref(),
+            intent,
+            timeout,
+            patience,
+        };
+        let Judged {
+            first,
+            connected,
+            keywords,
+        } = judge_shortlist_and_beside(&run, &items, &further, &mut stats.rank_calls);
+        let mut ranking = match first {
             Ok(ranking) => ranking,
-            Err(error) => {
-                stats.rerank_ms = rerank_started.elapsed().as_millis() as u64;
-                stats.attempts = 1;
-                let Some(reason) = patience.and(provider_unavailable(&stats.rank_calls)) else {
-                    oko::diagnostics::event("ranking.code.fallback", || {
-                        json!({
-                            "allowed": false, "patienceEnabled": patience.is_some(),
-                            "providerUnavailable": provider_unavailable(&stats.rank_calls),
-                            "calls": stats.rank_calls,
-                        })
-                    });
-                    return Err(error);
-                };
-                oko::diagnostics::event("ranking.code.fallback", || {
-                    json!({
-                        "allowed": true, "reason": reason, "selected": "lexical", "calls": stats.rank_calls,
-                    })
-                });
-                stats.lexical_fallback = Some(reason);
-                stats.candidates = lexical_candidates(chunks);
-                return Ok((lexical_results(chunks), stats));
-            }
+            Err(error) => return fallback_after_failed_ranking(error, &run, rerank_started, stats),
         };
         stats.rerank_ms = rerank_started.elapsed().as_millis() as u64;
         stats.ranked_candidates = items.len().saturating_sub(ranking.omitted_count);
         stats.omitted_candidates = chunks.len().saturating_sub(stats.ranked_candidates);
         stats.attempts = usize::from(!items.is_empty());
         let mut selected = chunks.to_vec();
-        let mut ranking = ranking;
         let final_order = backend.final_order();
         oko::diagnostics::event("ranking.code.final_order", || {
             json!({
@@ -620,33 +543,14 @@ fn rank_code_with_stats_inner(
         if !final_order.shown_first {
             stats.final_order = Some("score");
         }
-        let listed = |chunk: &search::Chunk, score: f64, connected: bool| CandidateScore {
-            path: chunk.path.clone(),
-            start_line: chunk.start_line,
-            end_line: chunk.end_line,
-            score: Some(if connected {
-                score * final_order.connected_weight
-            } else {
-                score
-            }),
-            connected,
-        };
-        let position = |id: &str| id.parse::<usize>().expect("IDs generated locally");
         // A recovery call replaces the ranking; what the first call judged still counts.
-        let mut beside: Vec<CandidateScore> = ranking
-            .judged
-            .iter()
-            .map(|(id, score)| listed(&chunks[position(id)], *score, false))
-            .collect();
-        beside.extend(
-            connected
-                .iter()
-                .map(|(index, score)| listed(&further.connected[*index], *score, true)),
-        );
-        beside.extend(
-            keywords
-                .iter()
-                .map(|(index, score)| listed(&further.keywords[*index], *score, false)),
+        let beside = judged_by_first_calls(
+            &ranking,
+            chunks,
+            &further,
+            &connected,
+            &keywords,
+            final_order.connected_weight,
         );
         oko::diagnostics::event("ranking.code.recovery_gate", || {
             json!({
@@ -656,141 +560,408 @@ fn rank_code_with_stats_inner(
             })
         });
         if ranking.results.is_empty() && !items.is_empty() && recover {
-            let recovery_started = Instant::now();
-            let mut recovery: Vec<_> = chunks.iter().take(8).cloned().collect();
-            recovery.extend(further.keywords.iter().take(8).cloned());
-            let recovery_items = oko::preview::items_for(&backend, &recovery, || {
-                oko::preview::recovery_previews_with_context(question, &recovery, corpus, intent)
-            })?;
-            // Do not spend a second call on the same evidence with different IDs.
-            let changed = recovery_items.iter().any(|candidate| {
-                !items
-                    .iter()
-                    .any(|old| old.source == candidate.source && old.text == candidate.text)
-            });
-            oko::diagnostics::event("ranking.code.recovery_evidence", || {
-                json!({
-                    "changed": changed, "chunks": recovery, "items": recovery_items,
-                    "decision": if changed { "rerank" } else { "skip_identical_evidence" },
-                })
-            });
-            stats.preview_ms += recovery_started.elapsed().as_millis() as u64;
-            if changed {
-                stats.request_bytes += request_bytes(&backend, question, &recovery_items, intent)?;
-                stats.recovery_candidates = if backend.reads_whole_chunks() {
-                    recovery_items.len()
-                } else {
-                    oko::ranking::prepare_request_with_intent(question, &recovery_items, intent)?
-                        .1
-                        .len()
-                };
-                let started = Instant::now();
-                let recovered = ranking::rank_items_with_stats(
-                    question,
-                    &recovery_items,
-                    &RankOptions {
-                        api_key: key,
-                        limit: ranking::MAX_ITEMS,
-                        offline: false,
-                        intent,
-                        timeout,
-                    },
-                    "recovery",
-                    &mut stats.rank_calls,
-                );
-                stats.rerank_ms += started.elapsed().as_millis() as u64;
-                stats.attempts += 1;
-                ranking = match recovered {
-                    Ok(ranking) => ranking,
-                    // Jev already judged the first shortlist irrelevant; keyword
-                    // order must not overrule that, so the miss stands.
-                    Err(_)
-                        if patience
-                            .and(provider_unavailable(&stats.rank_calls))
-                            .is_some() =>
-                    {
-                        oko::diagnostics::event("ranking.code.recovery_failed", || {
-                            json!({
-                                "reason": provider_unavailable(&stats.rank_calls),
-                                "policy": "keep_primary_irrelevant_result", "calls": stats.rank_calls,
-                            })
-                        });
-                        return Ok((Vec::new(), stats));
-                    }
-                    Err(error) => {
-                        oko::diagnostics::event("ranking.code.recovery_failed", || {
-                            json!({
-                                "policy": "propagate_error", "calls": stats.rank_calls,
-                            })
-                        });
-                        return Err(error);
-                    }
-                };
-                stats.recovered = !ranking.results.is_empty();
-                selected = recovery;
+            match recover_ranking(&run, &backend, &items, &further.keywords, &mut stats)? {
+                Recovery::Unchanged => {}
+                Recovery::Replaced(recovered, recovery) => {
+                    ranking = recovered;
+                    selected = recovery;
+                }
+                Recovery::MissStands => return Ok((Vec::new(), stats)),
             }
         }
-        stats.candidates = ranking
-            .judged
-            .iter()
-            .map(|(id, score)| listed(&selected[position(id)], *score, false))
-            .collect();
-        for candidate in beside {
-            let seen = stats.candidates.iter().any(|old| {
-                (&old.path, old.start_line, old.end_line)
-                    == (&candidate.path, candidate.start_line, candidate.end_line)
-            });
-            if !seen {
-                stats.candidates.push(candidate);
-            }
-        }
-        // Stable: at equal relevance the shortlist's own order stands.
-        stats
-            .candidates
-            .sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
-        let accepted: std::collections::HashSet<&str> = ranking
-            .results
-            .iter()
-            .map(|item| item.id.as_str())
-            .collect();
-        stats.runners_up = ranking
-            .judged
-            .iter()
-            .filter(|(id, score)| *score >= RUNNER_UP_FLOOR && !accepted.contains(id.as_str()))
-            .take(RUNNERS_UP)
-            .map(|(id, score)| {
-                let chunk = &selected[id.parse::<usize>().expect("IDs generated locally")];
-                CodeResult::new(chunk, *score)
-            })
-            .collect();
-        let mut scored: Vec<_> = ranking
-            .results
-            .into_iter()
-            .map(|item| {
-                let index: usize = item.id.parse().expect("IDs generated locally");
-                (selected[index].clone(), item.score)
-            })
-            .collect();
-        scored.sort_by(|(a, a_score), (b, b_score)| {
-            b_score
-                .total_cmp(a_score)
-                .then_with(|| search::compare_chunks(a, b))
-        });
-        oko::diagnostics::event("ranking.code.result_limit", || {
-            json!({
-                "orderedAccepted": scored,
-                "resultLimit": search::RESULT_LIMIT,
-                "discardedAfterLimit": scored.len().saturating_sub(search::RESULT_LIMIT),
-            })
-        });
-        scored.truncate(search::RESULT_LIMIT);
-        scored
+        stats.candidates =
+            merged_candidates(&ranking, &selected, beside, final_order.connected_weight);
+        stats.runners_up = runners_up(&ranking, &selected);
+        accepted_in_order(ranking, &selected)
     };
     let results = scored
         .into_iter()
         .map(|(chunk, score)| CodeResult::new(&chunk, score))
         .collect();
     Ok((results, stats))
+}
+
+/// What every step of one reranked search reads: the question, its shortlist
+/// and how the reranker is called.
+struct RankRun<'a> {
+    question: &'a str,
+    chunks: &'a [search::Chunk],
+    corpus: &'a [search::Chunk],
+    key: Option<&'a str>,
+    intent: RankingIntent,
+    timeout: std::time::Duration,
+    patience: Option<std::time::Duration>,
+}
+
+/// The shortlist's ranking, and the relevance by index of the connected and
+/// further keyword candidates judged beside it.
+struct Judged {
+    first: Result<ranking::ItemRanking>,
+    connected: Vec<(usize, f64)>,
+    keywords: Vec<(usize, f64)>,
+}
+
+/// How a recovery attempt ended when it did not fail outright.
+enum Recovery {
+    /// The fuller previews held nothing new, so no second call was made.
+    Unchanged,
+    /// The second call's ranking, and the chunks its IDs index.
+    Replaced(ranking::ItemRanking, Vec<search::Chunk>),
+    /// The provider was unavailable: the search ends with no results.
+    MissStands,
+}
+
+/// Keyword order without a reranker: every chunk is listed unscored and the
+/// first ones are the results.
+fn lexical_scored(
+    chunks: &[search::Chunk],
+    stats: &mut CodeRankingStats,
+) -> Vec<(search::Chunk, f64)> {
+    oko::diagnostics::event("ranking.code.branch", || json!({"branch": "lexical"}));
+    stats.candidates = lexical_candidates(chunks);
+    chunks
+        .iter()
+        .take(search::RESULT_LIMIT)
+        .map(|chunk| (chunk.clone(), chunk.lexical_score))
+        .collect()
+}
+
+/// What the configured reranker reads for the shortlist, with the request size
+/// and the time building it took recorded in `stats`.
+fn shortlist_items(
+    question: &str,
+    chunks: &[search::Chunk],
+    corpus: &[search::Chunk],
+    intent: RankingIntent,
+    stats: &mut CodeRankingStats,
+) -> Result<(oko::ranking::Backend, Vec<oko::RankItem>)> {
+    let preview_started = Instant::now();
+    let backend = oko::ranking::Backend::from_env()?;
+    let items = oko::preview::items_for(&backend, chunks, || {
+        oko::preview::ranking_previews_with_context(question, chunks, corpus, intent)
+    })?;
+    if !items.is_empty() {
+        stats.request_bytes = request_bytes(&backend, question, &items, intent)?;
+    }
+    stats.preview_ms = preview_started.elapsed().as_millis() as u64;
+    Ok((backend, items))
+}
+
+/// Judges the shortlist while two threads judge the candidates beside it, and
+/// records the extra calls in `rank_calls` ahead of the shortlist's own.
+fn judge_shortlist_and_beside(
+    run: &RankRun,
+    items: &[oko::RankItem],
+    further: &Further,
+    rank_calls: &mut Vec<RankCallStats>,
+) -> Judged {
+    let (question, corpus, intent, timeout) = (run.question, run.corpus, run.intent, run.timeout);
+    let (beside_connected, beside_keywords) = (&further.connected, &further.keywords);
+    let (first, beside) = std::thread::scope(|scope| {
+        let key = run.key;
+        let connected_context = oko::diagnostics::capture_context();
+        let connected = scope.spawn(move || {
+            let _context = oko::diagnostics::enter_context(connected_context);
+            // The implementation criteria exclude tests and callers by
+            // design; those are what a connection finds.
+            let intent = RankingIntent::Related;
+            judge_beside(
+                question,
+                beside_connected,
+                corpus,
+                key,
+                intent,
+                timeout,
+                "connected",
+            )
+        });
+        let keywords_context = oko::diagnostics::capture_context();
+        let keywords = scope.spawn(move || {
+            let _context = oko::diagnostics::enter_context(keywords_context);
+            judge_beside(
+                question,
+                beside_keywords,
+                corpus,
+                key,
+                intent,
+                timeout,
+                "further",
+            )
+        });
+        let first = ranking::rank_items_with_stats(
+            question,
+            items,
+            &RankOptions {
+                api_key: key.map(str::to_owned),
+                limit: ranking::MAX_ITEMS,
+                offline: false,
+                intent,
+                timeout,
+            },
+            "normal",
+            rank_calls,
+        );
+        let join =
+            |handle: std::thread::ScopedJoinHandle<'_, _>| handle.join().expect("ranking thread");
+        (first, [join(connected), join(keywords)])
+    });
+    let [(connected, connected_calls), (keywords, keyword_calls)] = beside;
+    // Ahead of the shortlist's call: whether Jev was reachable is read from the last one.
+    rank_calls.splice(0..0, connected_calls.into_iter().chain(keyword_calls));
+    Judged {
+        first,
+        connected,
+        keywords,
+    }
+}
+
+/// When the shortlist's ranking failed: keyword order if the caller is patient
+/// and the provider was unavailable, otherwise the error itself.
+fn fallback_after_failed_ranking(
+    error: anyhow::Error,
+    run: &RankRun,
+    rerank_started: Instant,
+    mut stats: CodeRankingStats,
+) -> Result<(Vec<CodeResult>, CodeRankingStats)> {
+    let (chunks, patience) = (run.chunks, run.patience);
+    stats.rerank_ms = rerank_started.elapsed().as_millis() as u64;
+    stats.attempts = 1;
+    let Some(reason) = patience.and(provider_unavailable(&stats.rank_calls)) else {
+        oko::diagnostics::event("ranking.code.fallback", || {
+            json!({
+                "allowed": false, "patienceEnabled": patience.is_some(),
+                "providerUnavailable": provider_unavailable(&stats.rank_calls),
+                "calls": stats.rank_calls,
+            })
+        });
+        return Err(error);
+    };
+    oko::diagnostics::event("ranking.code.fallback", || {
+        json!({
+            "allowed": true, "reason": reason, "selected": "lexical", "calls": stats.rank_calls,
+        })
+    });
+    stats.lexical_fallback = Some(reason);
+    stats.candidates = lexical_candidates(chunks);
+    Ok((lexical_results(chunks), stats))
+}
+
+/// A judged chunk as a listed candidate. A connected one's relevance is scaled
+/// by `connected_weight` to share the shortlist's scale.
+fn listed(
+    chunk: &search::Chunk,
+    score: f64,
+    connected: bool,
+    connected_weight: f64,
+) -> CandidateScore {
+    CandidateScore {
+        path: chunk.path.clone(),
+        start_line: chunk.start_line,
+        end_line: chunk.end_line,
+        score: Some(if connected {
+            score * connected_weight
+        } else {
+            score
+        }),
+        connected,
+    }
+}
+
+/// The index a locally generated candidate ID stands for.
+fn position(id: &str) -> usize {
+    id.parse::<usize>().expect("IDs generated locally")
+}
+
+/// Everything the first round of calls judged, as listed candidates: the
+/// shortlist, then the connected candidates, then the further keyword ones.
+fn judged_by_first_calls(
+    ranking: &ranking::ItemRanking,
+    chunks: &[search::Chunk],
+    further: &Further,
+    connected: &[(usize, f64)],
+    keywords: &[(usize, f64)],
+    connected_weight: f64,
+) -> Vec<CandidateScore> {
+    let mut beside: Vec<CandidateScore> = ranking
+        .judged
+        .iter()
+        .map(|(id, score)| listed(&chunks[position(id)], *score, false, connected_weight))
+        .collect();
+    beside.extend(
+        connected.iter().map(|(index, score)| {
+            listed(&further.connected[*index], *score, true, connected_weight)
+        }),
+    );
+    beside.extend(
+        keywords.iter().map(|(index, score)| {
+            listed(&further.keywords[*index], *score, false, connected_weight)
+        }),
+    );
+    beside
+}
+
+/// The second attempt when nothing was accepted: judges the first candidates
+/// again with fuller previews, unless those previews hold nothing new.
+fn recover_ranking(
+    run: &RankRun,
+    backend: &oko::ranking::Backend,
+    items: &[oko::RankItem],
+    further_keywords: &[search::Chunk],
+    stats: &mut CodeRankingStats,
+) -> Result<Recovery> {
+    let (question, corpus, intent) = (run.question, run.corpus, run.intent);
+    let recovery_started = Instant::now();
+    let mut recovery: Vec<_> = run.chunks.iter().take(8).cloned().collect();
+    recovery.extend(further_keywords.iter().take(8).cloned());
+    let recovery_items = oko::preview::items_for(backend, &recovery, || {
+        oko::preview::recovery_previews_with_context(question, &recovery, corpus, intent)
+    })?;
+    // Do not spend a second call on the same evidence with different IDs.
+    let changed = recovery_items.iter().any(|candidate| {
+        !items
+            .iter()
+            .any(|old| old.source == candidate.source && old.text == candidate.text)
+    });
+    oko::diagnostics::event("ranking.code.recovery_evidence", || {
+        json!({
+            "changed": changed, "chunks": recovery, "items": recovery_items,
+            "decision": if changed { "rerank" } else { "skip_identical_evidence" },
+        })
+    });
+    stats.preview_ms += recovery_started.elapsed().as_millis() as u64;
+    if !changed {
+        return Ok(Recovery::Unchanged);
+    }
+    stats.request_bytes += request_bytes(backend, question, &recovery_items, intent)?;
+    stats.recovery_candidates = if backend.reads_whole_chunks() {
+        recovery_items.len()
+    } else {
+        oko::ranking::prepare_request_with_intent(question, &recovery_items, intent)?
+            .1
+            .len()
+    };
+    let started = Instant::now();
+    let recovered = ranking::rank_items_with_stats(
+        question,
+        &recovery_items,
+        &RankOptions {
+            api_key: run.key.map(str::to_owned),
+            limit: ranking::MAX_ITEMS,
+            offline: false,
+            intent,
+            timeout: run.timeout,
+        },
+        "recovery",
+        &mut stats.rank_calls,
+    );
+    stats.rerank_ms += started.elapsed().as_millis() as u64;
+    stats.attempts += 1;
+    let ranking = match recovered {
+        Ok(ranking) => ranking,
+        // Jev already judged the first shortlist irrelevant; keyword
+        // order must not overrule that, so the miss stands.
+        Err(_)
+            if run
+                .patience
+                .and(provider_unavailable(&stats.rank_calls))
+                .is_some() =>
+        {
+            oko::diagnostics::event("ranking.code.recovery_failed", || {
+                json!({
+                    "reason": provider_unavailable(&stats.rank_calls),
+                    "policy": "keep_primary_irrelevant_result", "calls": stats.rank_calls,
+                })
+            });
+            return Ok(Recovery::MissStands);
+        }
+        Err(error) => {
+            oko::diagnostics::event("ranking.code.recovery_failed", || {
+                json!({
+                    "policy": "propagate_error", "calls": stats.rank_calls,
+                })
+            });
+            return Err(error);
+        }
+    };
+    stats.recovered = !ranking.results.is_empty();
+    Ok(Recovery::Replaced(ranking, recovery))
+}
+
+/// Every candidate of the final ranking, best first: what the final call
+/// judged, then whatever else the first round judged that is not already listed.
+fn merged_candidates(
+    ranking: &ranking::ItemRanking,
+    selected: &[search::Chunk],
+    beside: Vec<CandidateScore>,
+    connected_weight: f64,
+) -> Vec<CandidateScore> {
+    let mut candidates: Vec<CandidateScore> = ranking
+        .judged
+        .iter()
+        .map(|(id, score)| listed(&selected[position(id)], *score, false, connected_weight))
+        .collect();
+    for candidate in beside {
+        let seen = candidates.iter().any(|old| {
+            (&old.path, old.start_line, old.end_line)
+                == (&candidate.path, candidate.start_line, candidate.end_line)
+        });
+        if !seen {
+            candidates.push(candidate);
+        }
+    }
+    // Stable: at equal relevance the shortlist's own order stands.
+    candidates.sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+    candidates
+}
+
+/// The best judged candidates that were not accepted but reached the
+/// runner-up floor, with their source.
+fn runners_up(ranking: &ranking::ItemRanking, selected: &[search::Chunk]) -> Vec<CodeResult> {
+    let accepted: std::collections::HashSet<&str> = ranking
+        .results
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    ranking
+        .judged
+        .iter()
+        .filter(|(id, score)| *score >= RUNNER_UP_FLOOR && !accepted.contains(id.as_str()))
+        .take(RUNNERS_UP)
+        .map(|(id, score)| {
+            let chunk = &selected[id.parse::<usize>().expect("IDs generated locally")];
+            CodeResult::new(chunk, *score)
+        })
+        .collect()
+}
+
+/// The accepted results as chunks, best first with ties in chunk order, cut
+/// to the result limit.
+fn accepted_in_order(
+    ranking: ranking::ItemRanking,
+    selected: &[search::Chunk],
+) -> Vec<(search::Chunk, f64)> {
+    let mut scored: Vec<_> = ranking
+        .results
+        .into_iter()
+        .map(|item| {
+            let index: usize = item.id.parse().expect("IDs generated locally");
+            (selected[index].clone(), item.score)
+        })
+        .collect();
+    scored.sort_by(|(a, a_score), (b, b_score)| {
+        b_score
+            .total_cmp(a_score)
+            .then_with(|| search::compare_chunks(a, b))
+    });
+    oko::diagnostics::event("ranking.code.result_limit", || {
+        json!({
+            "orderedAccepted": scored,
+            "resultLimit": search::RESULT_LIMIT,
+            "discardedAfterLimit": scored.len().saturating_sub(search::RESULT_LIMIT),
+        })
+    });
+    scored.truncate(search::RESULT_LIMIT);
+    scored
 }
 
 fn snippet(text: &str) -> String {
