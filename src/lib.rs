@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod floor;
 pub mod investigate;
 pub mod jev_log;
+pub mod lupa;
 pub mod navigation;
 pub mod prefetch;
 pub mod preview;

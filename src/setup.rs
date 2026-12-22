@@ -1284,7 +1284,10 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     if !options.quiet {
         println!("Setting up {names} for {}", options.root.display());
     }
-    if !options.offline {
+    // Only Jev is reached with a TypeSafe key; a local model needs none.
+    let jev =
+        oko::ranking::Backend::from_env().map_or(true, |backend| backend.needs_typesafe_key());
+    if !options.offline && jev {
         crate::auth::setup(&options.root, options.quiet)?;
     }
     // This copy can survive deletion of the download or development build.
@@ -1304,6 +1307,9 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
         fs::remove_file(&plugin).with_context(|| format!("Cannot remove {}", plugin.display()))?;
     }
     record_project(&install, &options)?;
+    if !options.offline {
+        lupa_step(options.quiet)?;
+    }
     if options.quiet {
         return Ok(());
     }
@@ -1315,6 +1321,44 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
         shared_opencode,
     );
     Ok(())
+}
+/// Lupa, when Oko looks after it: started if it is on this computer, offered
+/// once if it is not. Declining leaves setup complete; searches then come back
+/// in keyword order until `oko lupa install` is run.
+fn lupa_step(quiet: bool) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    if !oko::lupa::managed() {
+        return Ok(());
+    }
+    if oko::lupa::installed(&oko::lupa::home()?) {
+        // Loading takes a few seconds; the first search finds it running.
+        oko::lupa::autostart();
+        return Ok(());
+    }
+    let later = "Lupa is not installed, so searches come back in keyword order. Run `oko lupa install` (about 1 GB, once per computer).";
+    if quiet || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        if !quiet {
+            println!("{later}");
+        }
+        return Ok(());
+    }
+    print!(
+        "Lupa is the model that ranks your search results. It is free and runs on this computer.\nDownload it now (about 1 GB, once per computer)? [Y/n] "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    ) {
+        oko::lupa::install()
+    } else {
+        println!(
+            "{later}\nTo keep using Jev instead, set OKO_RERANKER=jev where your coding agent starts."
+        );
+        Ok(())
+    }
 }
 /// What the per-client steps of `run` share: the chosen options and where the
 /// installed copies of Oko and ripgrep live.

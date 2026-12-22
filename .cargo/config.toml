@@ -1,0 +1,4 @@
+# Commands run through cargo (`cargo test`, `cargo run`) never start Lupa's
+# model server by themselves; an installed Oko does. See src/lupa.rs.
+[env]
+OKO_LUPA_AUTOSTART = "0"

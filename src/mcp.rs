@@ -2633,6 +2633,11 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     // local-only mode makes no network calls.
     if !offline {
         std::thread::spawn(|| crate::update::refresh(Duration::from_secs(5)));
+        // Lupa loads while the agent reads its first prompt. Setup's own
+        // connection check (OKO_NO_PREWARM) starts nothing.
+        if std::env::var_os("OKO_NO_PREWARM").is_none() {
+            std::thread::spawn(oko::lupa::autostart);
+        }
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{env, fs::File, io::Read, path::Path, time::Instant};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nNormal ranking requires a TypeSafe key: run `oko auth login`, set TYPESAFE_API_KEY, or use .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko lupa install|start|stop|status|idle [MINUTES|never]\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nEach command explains itself: oko setup --help, oko lupa --help, and so on.\nLupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.\nOKO_RERANKER=jev uses TypeSafe's hosted Jev instead and needs a key: oko auth login, TYPESAFE_API_KEY or .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
 
 #[derive(Debug, PartialEq)]
 struct Arguments {
@@ -137,6 +137,29 @@ pub(crate) fn api_key(cwd: &Path) -> Result<Option<String>> {
         return Ok(Some(NO_TYPESAFE_KEY.into()));
     }
     auth::api_key(cwd)
+}
+
+/// Before a search typed in a terminal: Lupa's server, started and waited for
+/// when Oko looks after it. A search goes on without it, in keyword order,
+/// and says why.
+fn start_lupa() {
+    if !oko::lupa::managed() || !oko::lupa::autostarts() {
+        return;
+    }
+    match oko::lupa::ensure(std::time::Duration::from_secs(90)) {
+        Ok(oko::lupa::State::Running | oko::lupa::State::Started) => {}
+        Ok(oko::lupa::State::Starting) => {
+            eprintln!("Notice: Lupa is still starting, so this search is in keyword order.");
+        }
+        Ok(oko::lupa::State::NotInstalled) => eprintln!(
+            "Notice: Lupa is not installed, so this search is in keyword order. Run `oko lupa install` (about 1 GB, once per computer)."
+        ),
+        Err(error) => {
+            eprintln!(
+                "Notice: Lupa could not be started ({error:#}); this search is in keyword order."
+            );
+        }
+    }
 }
 
 /// What `api_key` returns when the chosen reranker is not Jev.
@@ -1003,7 +1026,12 @@ fn run() -> Result<()> {
     if args.first().is_some_and(|arg| arg == "setup") {
         return setup::run(&args[1..], &cwd);
     }
+    if args.first().is_some_and(|arg| arg == "lupa") {
+        return oko::lupa::run(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "hook") {
+        // A prompt hook never waits for Lupa: it starts it for the next prompt.
+        oko::lupa::autostart();
         if args.get(1).is_some_and(|arg| arg == "cursor-prompt") {
             return mcp::cursor_prompt(&args[2..], &cwd);
         }
@@ -1016,6 +1044,9 @@ fn run() -> Result<()> {
         return oko::jev_log::run(&args[1..]);
     }
     let parsed = parse_arguments(&args).map_err(|error| anyhow::anyhow!("{error}\n\n{USAGE}"))?;
+    if !parsed.offline {
+        start_lupa();
+    }
     let key = if parsed.offline { None } else { api_key(&cwd)? };
     if let Some(input) = parsed.input {
         let items = read_items(&cwd.join(input))?;
@@ -1240,8 +1271,8 @@ fn main() {
             let command = env::args().nth(1);
             let name = match command.as_deref() {
                 Some(
-                    "ask" | "rank" | "mcp" | "hook" | "auth" | "setup" | "upgrade" | "stats"
-                    | "benchmark" | "benchmark-items",
+                    "ask" | "rank" | "mcp" | "hook" | "auth" | "setup" | "lupa" | "upgrade"
+                    | "stats" | "benchmark" | "benchmark-items",
                 ) => command.as_deref(),
                 _ => None,
             };
