@@ -14,16 +14,17 @@ ranked. Oko downloads it once and starts it when a search needs it.
 oko lupa install
 ```
 
-This downloads about 1 GB, once per computer, into one folder that every
-project shares. It needs [uv](https://docs.astral.sh/uv/) or Python 3.10 or
+This downloads once per computer, into one folder that every project shares:
+about 1 GB on a Mac, about 6 GB on Linux (PyTorch's NVIDIA libraries are most
+of it). It needs [uv](https://docs.astral.sh/uv/) or Python 3.10 or
 newer; Oko makes a Python environment of its own and does not touch yours.
 Running the command again is safe: finished parts are reused.
 
 | | |
 |---|---|
-| macOS with an Apple chip | Runs on the Mac's GPU. |
-| Linux with an NVIDIA card | Runs on the card. |
-| No graphics card | Runs on the processor, which is slow. Oko tells you when this is the case. |
+| macOS with an Apple chip | Runs on the Mac's GPU: about a second a search. |
+| Linux with an NVIDIA card | Runs on the card: a fraction of a second a search. |
+| No graphics card | Runs on the processor: 10 to 15 seconds a search on a fast desktop, longer than Oko waits, so most searches come back in keyword order. `oko lupa install` says so; with a TypeSafe key saved it switches you to Jev, and without one it tells you how. |
 | Windows | Not supported yet. |
 
 ## On and off
@@ -88,6 +89,7 @@ of your own, Oko installs, starts and stops nothing.
 | Setting | What it does |
 |---|---|
 | `OKO_LUPA_IDLE_MINUTES` | Minutes without a search before Lupa stops, for this one process. Wins over `oko lupa idle`. `0` is never. |
+| `OKO_LUPA_DEVICE` | `cuda`, `mps` or `cpu`: where Lupa runs, instead of its own pick. |
 | `OKO_LUPA_AUTOSTART=0` | Oko never starts Lupa by itself; use `oko lupa start`. |
 | `OKO_LUPA_HOME` | The folder Lupa is installed in. Default: `oko/lupa` under your user data folder. |
 

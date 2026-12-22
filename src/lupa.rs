@@ -65,7 +65,7 @@ const START_PATIENCE: Duration = Duration::from_secs(120);
 const IDLE_MINUTES: f64 = 60.0;
 /// Another process's start is trusted for this long before it is taken over.
 const LOCK_PATIENCE: Duration = Duration::from_secs(120);
-const USAGE: &str = "Usage: oko lupa install        Download Lupa (about 1 GB, once per computer) and start it\n       oko lupa start          Start Lupa's server if it is not running\n       oko lupa stop           Stop the server Oko started\n       oko lupa status         Say whether Lupa is installed and running\n       oko lupa idle [MINUTES|never]\n                               Show or set how long Lupa stays on without a search (default 60)\n\nLupa is the local model that ranks Oko's search results. Oko starts it by itself when a search needs it, and it stops itself after an hour without a search.";
+const USAGE: &str = "Usage: oko lupa install        Download Lupa (once per computer: about 1 GB on a Mac, 6 GB on Linux) and start it\n       oko lupa start          Start Lupa's server if it is not running\n       oko lupa stop           Stop the server Oko started\n       oko lupa status         Say whether Lupa is installed and running\n       oko lupa idle [MINUTES|never]\n                               Show or set how long Lupa stays on without a search (default 60)\n\nLupa is the local model that ranks Oko's search results. Oko starts it by itself when a search needs it, and it stops itself after an hour without a search.";
 
 /// Whether Oko looks after Lupa itself under the settings read through
 /// `lookup`: Lupa is the reranker and no server URL of the user's own is set.
@@ -338,7 +338,14 @@ fn spawn(home: &Path) -> Result<()> {
         .arg("--model")
         .arg(&model)
         .args(["--port", &PORT.to_string(), "--engine", "torch"])
-        .args(["--device", "auto", "--score-affine", SCORE_AFFINE])
+        .args(["--score-affine", SCORE_AFFINE, "--device"])
+        // `OKO_LUPA_DEVICE` (cuda, mps or cpu) overrides the server's own pick.
+        .arg(
+            std::env::var("OKO_LUPA_DEVICE")
+                .ok()
+                .filter(|device| matches!(device.as_str(), "cuda" | "mps" | "cpu"))
+                .unwrap_or_else(|| "auto".into()),
+        )
         .args([
             "--idle-exit",
             &(idle_minutes(
@@ -447,7 +454,8 @@ fn step(command: &mut Command, what: &str) -> Result<()> {
 
 /// Downloads everything Lupa needs into [`home`]. Safe to run again: finished
 /// parts are reused.
-pub fn install() -> Result<()> {
+/// Returns the device the server reports (`cuda`, `mps` or `cpu`) once it answers.
+pub fn install() -> Result<Option<String>> {
     let home = home()?;
     fs::create_dir_all(&home).with_context(|| format!("Cannot create {}", home.display()))?;
     println!("Installing Lupa in {}", home.display());
@@ -513,19 +521,29 @@ pub fn install() -> Result<()> {
     )?;
     println!("3/3 Starting Lupa");
     match ensure(START_PATIENCE)? {
-        State::Running | State::Started => println!("Lupa is ready. {}", describe(health())),
-        _ => println!(
-            "Lupa is installed but has not answered yet. See {}",
-            home.join("server.log").display()
-        ),
+        State::Running | State::Started => {
+            let health = health();
+            let device = health
+                .as_ref()
+                .and_then(|value| value["device"].as_str())
+                .map(str::to_owned);
+            println!("Lupa is ready. {}", describe(health));
+            Ok(device)
+        }
+        _ => {
+            println!(
+                "Lupa is installed but has not answered yet. See {}",
+                home.join("server.log").display()
+            );
+            Ok(None)
+        }
     }
-    Ok(())
 }
 
 fn describe(health: Option<Value>) -> String {
     match health.as_ref().and_then(|value| value["device"].as_str()) {
         Some("cpu") => {
-            "It runs on the processor, which is slow; a graphics card is much faster.".into()
+            "It runs on the processor: over 10 seconds a search, longer than Oko waits. A graphics card is much faster.".into()
         }
         Some(device) => format!("It runs on {device}."),
         None => String::new(),
@@ -535,7 +553,7 @@ fn describe(health: Option<Value>) -> String {
 /// `oko lupa ...`.
 pub fn run(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
-        Some("install") if args.len() == 1 => install(),
+        Some("install") if args.len() == 1 => install().map(|_| ()),
         Some("start") if args.len() == 1 => {
             match ensure(START_PATIENCE)? {
                 State::Running => println!("Lupa is already running. {}", describe(health())),
@@ -573,7 +591,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             if !managed() {
                 println!(
-                    "Note: this shell's OKO_RERANKER settings point Oko at another reranker or server."
+                    "Note: Oko is set to rank with another model or server (see `oko ranker`)."
                 );
             }
             Ok(())

@@ -72,7 +72,7 @@ refreshes every project set up with the copy there.
 ## oko lupa
 
 ```text
-Usage: oko lupa install        Download Lupa (about 1 GB, once per computer) and start it
+Usage: oko lupa install        Download Lupa (once per computer: about 1 GB on a Mac, 6 GB on Linux) and start it
        oko lupa start          Start Lupa's server if it is not running
        oko lupa stop           Stop the server Oko started
        oko lupa status         Say whether Lupa is installed and running

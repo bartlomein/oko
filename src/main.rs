@@ -173,7 +173,7 @@ fn ranker(args: &[String], cwd: &Path) -> Result<()> {
             }
             if name == "lupa" && !oko::lupa::installed(&oko::lupa::home()?) {
                 println!(
-                    "Lupa is not installed yet: run `oko lupa install` (about 1 GB, once per computer)."
+                    "Lupa is not installed yet: run `oko lupa install` (once per computer: about 1 GB on a Mac, 6 GB on Linux)."
                 );
             }
             if name == "jev" && auth::api_key(cwd).ok().flatten().is_none() {
@@ -203,7 +203,7 @@ fn start_lupa() {
             eprintln!("Notice: Lupa is still starting, so this search is in keyword order.");
         }
         Ok(oko::lupa::State::NotInstalled) => eprintln!(
-            "Notice: Lupa is not installed, so this search is in keyword order. Run `oko lupa install` (about 1 GB, once per computer)."
+            "Notice: Lupa is not installed, so this search is in keyword order. Run `oko lupa install` (once per computer: about 1 GB on a Mac, 6 GB on Linux)."
         ),
         Err(error) => {
             eprintln!(
@@ -1078,6 +1078,10 @@ fn run() -> Result<()> {
         return setup::run(&args[1..], &cwd);
     }
     if args.first().is_some_and(|arg| arg == "lupa") {
+        if matches!(&args[1..], [only] if only == "install") {
+            let device = oko::lupa::install()?;
+            return setup::without_graphics_card(&cwd, device.as_deref());
+        }
         return oko::lupa::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "ranker") {

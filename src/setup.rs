@@ -1312,7 +1312,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     }
     record_project(&install, &options)?;
     if !options.offline {
-        lupa_step(options.quiet)?;
+        lupa_step(&options.root, options.quiet)?;
     }
     if options.quiet {
         return Ok(());
@@ -1352,7 +1352,7 @@ fn choose_ranker(root: &Path, quiet: bool) -> Result<()> {
         return Ok(());
     }
     print!(
-        "Oko now ranks with Lupa: free, and it runs on this computer (about 1 GB to download).\nSwitch to Lupa, or keep Jev? [lupa/jev] (default: lupa) "
+        "Oko now ranks with Lupa: free, and it runs on this computer (a one-time download: about 1 GB on a Mac, 6 GB on Linux).\nSwitch to Lupa, or keep Jev? [lupa/jev] (default: lupa) "
     );
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -1366,10 +1366,37 @@ fn choose_ranker(root: &Path, quiet: bool) -> Result<()> {
     println!("Saved. Change it any time with `oko ranker lupa` or `oko ranker jev`.");
     Ok(())
 }
+/// After an install on a computer with no graphics card: Lupa answers too
+/// slowly there for Oko's wait, so someone with a TypeSafe key is moved to
+/// Jev and everyone else is told how to get there.
+pub(crate) fn without_graphics_card(root: &Path, device: Option<&str>) -> Result<()> {
+    if device != Some("cpu") {
+        return Ok(());
+    }
+    println!(
+        "\nNo graphics card was found. Lupa takes over 10 seconds a search on this computer, longer than Oko waits, so most searches would come back in keyword order."
+    );
+    let has_key = crate::auth::api_key(root)
+        .ok()
+        .flatten()
+        .is_some_and(|key| !crate::config::trim(&key).is_empty());
+    if has_key {
+        oko::ranking::save_ranker("jev", true)?;
+        oko::lupa::stop()?;
+        println!(
+            "Switched to Jev, using your TypeSafe key. `oko ranker lupa` switches back any time."
+        );
+    } else {
+        println!(
+            "For ranked results here, use Jev: run `oko auth login` (it needs a TypeSafe key), then `oko ranker jev`."
+        );
+    }
+    Ok(())
+}
 /// Lupa, when Oko looks after it: started if it is on this computer, offered
 /// once if it is not. Declining leaves setup complete; searches then come back
 /// in keyword order until `oko lupa install` is run.
-fn lupa_step(quiet: bool) -> Result<()> {
+fn lupa_step(root: &Path, quiet: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
     if !oko::lupa::managed() {
         return Ok(());
@@ -1379,7 +1406,7 @@ fn lupa_step(quiet: bool) -> Result<()> {
         oko::lupa::autostart();
         return Ok(());
     }
-    let later = "Lupa is not installed, so searches come back in keyword order. Run `oko lupa install` (about 1 GB, once per computer).";
+    let later = "Lupa is not installed, so searches come back in keyword order. Run `oko lupa install` (once per computer: about 1 GB on a Mac, 6 GB on Linux).";
     if quiet || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         if !quiet {
             println!("{later}");
@@ -1387,7 +1414,7 @@ fn lupa_step(quiet: bool) -> Result<()> {
         return Ok(());
     }
     print!(
-        "Lupa is the model that ranks your search results. It is free and runs on this computer.\nDownload it now (about 1 GB, once per computer)? [Y/n] "
+        "Lupa is the model that ranks your search results. It is free and runs on this computer.\nDownload it now (once per computer: about 1 GB on a Mac, 6 GB on Linux)? [Y/n] "
     );
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -1396,7 +1423,8 @@ fn lupa_step(quiet: bool) -> Result<()> {
         answer.trim().to_ascii_lowercase().as_str(),
         "" | "y" | "yes"
     ) {
-        oko::lupa::install()
+        let device = oko::lupa::install()?;
+        without_graphics_card(root, device.as_deref())
     } else {
         println!("{later}\nTo rank with Jev instead, run `oko ranker jev`.");
         Ok(())
