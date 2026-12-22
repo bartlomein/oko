@@ -24,7 +24,7 @@ use std::{
 
 /// Where the model lives on Hugging Face, and the exact upload Oko was
 /// tested with. A later upload to the same page changes nothing here.
-pub const REPO: &str = "bartlomein/lupa";
+pub const REPO: &str = "bartlomein/lupa-68m";
 pub const REVISION: &str = "5e0574bc1de314cdfcddb0d3394322b1498a0a89";
 /// SHA-256 of `model.safetensors` at [`REVISION`].
 pub const WEIGHTS_SHA256: &str = "760359b5036d68b9442b6cb8ecbb82f9a0a3df441cef9d1e3568f6146bc0ea9f";
