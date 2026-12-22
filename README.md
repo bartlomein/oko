@@ -18,21 +18,20 @@ Oko gives Claude Code, Codex, Cursor, OpenCode and Pi a better code search. When
 you ask your agent about your code, Oko has already found the relevant source,
 so the agent spends fewer rounds searching and reading files it does not need.
 
+The ranking is done by [Lupa](https://huggingface.co/bartlomein/lupa-68m), a
+small open model that runs on your own computer. No account, no key, and your
+code is not sent anywhere to be ranked.
+
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-sessions-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/agent-sessions-light.svg">
-    <img alt="Bar chart: with Oko, Claude Code spends 47% less time, 44% fewer tokens and 89% fewer tool calls; Codex 26%, 43% and 80%; OpenCode 47%, 43% and 87%; Pi 51%, 33% and 85%; Cursor 6%, 40% and 65%." src="docs/images/agent-sessions-light.svg" width="760">
-  </picture>
+  <img alt="Bar chart. The same coding agent alone and with Oko and Lupa on SWE-bench Verified, ContextBench and SWE-bench Multilingual. Bugs fixed stays about level; tokens per bug fall 26 to 35 percent; tool calls per bug fall 52 to 62 percent." src="docs/images/lupa-results.png" width="900">
   <br>
-  <sub>Nine coding tasks on Astro, HTTPX and ripgrep, three runs each, with and without Oko. <a href="#results">Results</a> · <a href="docs/benchmark-results.md#agent-sessions">Method</a></sub>
+  <sub>1,285 bugs from three public benchmarks, the same agent with and without Oko. <a href="#results">Results</a> · <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">Every run</a></sub>
 </p>
 
-- **Faster:** about half the time in Claude Code, OpenCode and Pi; a quarter less in Codex.
-- **Cheaper:** 33–44% fewer tokens with every tool we measured.
-- **Fewer detours:** 65–89% fewer tool calls.
-- **Better ranking:** puts the right file first more often than any published method on [Agent Retrieval Bench](#other-benchmarks).
-- **Local first:** search runs on your machine; only the question and selected snippets go to the ranker ([privacy](docs/privacy.md)).
+- **Cheaper:** 26–35% fewer tokens and 18–22% lower cost per bug.
+- **Fewer detours:** 52–62% fewer tool calls.
+- **Same fixes:** level on SWE-bench Verified, 4 points higher on ContextBench, 2.4 points lower on SWE-bench Multilingual.
+- **Local and free:** search and ranking both run on your machine ([privacy](docs/privacy.md)).
 
 ## Quick start
 
@@ -44,10 +43,14 @@ oko setup --client claude     # or codex, cursor, opencode, pi, all
 
 Without Homebrew: `curl -fsSL https://raw.githubusercontent.com/bartlomein/oko/main/install.sh | sh`.
 
-Then use your coding tool as usual. Setup asks for a [TypeSafe AI](https://typesafe.ai/)
-key the first time, connects your tool to Oko for this project, and checks the
-connection. Run it once per project; `oko upgrade` keeps everything current
-(with Homebrew, run `brew upgrade oko` first).
+Then use your coding tool as usual. The first setup offers to download Lupa,
+once per computer (about 1 GB on a Mac, about 6 GB on Linux). Setup connects
+your tool to Oko for this project and checks the connection. Run it once per
+project; `oko upgrade` keeps everything current (with Homebrew, run
+`brew upgrade oko` first).
+
+Lupa wants an Apple-silicon Mac or Linux with an NVIDIA card. Without a graphics
+card it is too slow, and Oko says so; see [Lupa](docs/lupa.md).
 
 <details>
 <summary><strong>Codex:</strong> approve Oko's hook once</summary>
@@ -82,14 +85,39 @@ Start a new session after setup.
 macOS (Apple Silicon and Intel) and Linux (ARM64 and x64, glibc 2.35+). The
 installer puts `oko` in `~/.local/bin`; add it to your `PATH` if needed.
 [Other install options](docs/installation.md) · [Connect a tool by hand](docs/clients.md) ·
-[Keys and configuration](docs/configuration.md). For search without a key,
-add `--no-jev`: local keyword ranking only.
+[Configuration](docs/configuration.md). To search with no ranking model at all,
+add `--no-jev`: keyword order only.
 </details>
 
 ## Results
 
-The same task given to the same coding tool twice, once with its own search and
-once with Oko, in the same run. Means per session.
+The same agent ran each bug twice: alone, and with Oko and Lupa. Each cell is
+agent alone → with Oko.
+
+| Benchmark | Bugs fixed | Tokens per bug | Tool calls per bug | Cost per bug |
+| --- | --- | --- | --- | --- |
+| **SWE-bench Verified** (495 bugs) | 400 → 399 (80.8% → 80.6%) | 79,114 → 53,295 (−33%) | 13.7 → 5.3 (−62%) | 6.2¢ → 4.8¢ (−22%) |
+| **ContextBench** (500 bugs, 8 languages) | 297 → 317 (59.4% → 63.4%) | 130,137 → 95,781 (−26%) | 16.4 → 7.9 (−52%) | 8.8¢ → 7.3¢ (−18%) |
+| **SWE-bench Multilingual** (290 bugs, average of two runs) | 447 → 433 of 580 tries (77.1% → 74.7%) | 106,159 → 69,370 (−35%) | 15.2 → 6.8 (−55%) | 7.5¢ → 5.9¢ (−22%) |
+
+<sub>opencode 1.18.34 with GPT-6.2 Sol at medium effort, read, glob, grep and edit only, one attempt per bug, December 2026. Our own runs, not leaderboard entries. Setup, limits and how each number is counted are on the <a href="https://huggingface.co/bartlomein/lupa-68m">Lupa model page</a>; every session is in the <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">evaluation runs dataset</a>.</sub>
+
+### Earlier results, with the Jev ranker
+
+Before Lupa, Oko ranked with [Jev](https://typesafe.ai/), TypeSafe AI's hosted
+model, which is still available (`oko ranker jev`). These were measured with Jev
+on Oko 0.9 and earlier. The same task given to the same coding tool twice, once
+with its own search and once with Oko, in the same run. Means per session.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-sessions-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/agent-sessions-light.svg">
+    <img alt="Bar chart: with Oko and the Jev ranker, Claude Code spends 47% less time, 44% fewer tokens and 89% fewer tool calls; Codex 26%, 43% and 80%; OpenCode 47%, 43% and 87%; Pi 51%, 33% and 85%; Cursor 6%, 40% and 65%." src="docs/images/agent-sessions-light.svg" width="760">
+  </picture>
+  <br>
+  <sub>Nine coding tasks on Astro, HTTPX and ripgrep, three runs each. <a href="docs/benchmark-results.md#agent-sessions">Method</a></sub>
+</p>
 
 | Coding tool | Time | Tokens | Tool calls | Tasks passed (without → with) |
 | --- | --- | --- | --- | --- |
@@ -101,7 +129,7 @@ once with Oko, in the same run. Means per session.
 
 <sub>Models: Claude Sonnet 5.5 (Claude Code), GPT-6.1 Sol (Codex, OpenCode, Pi), Grok 4.7 High (Cursor), at their default or low effort. Cursor's row is from its own run on the previous release; the others are from October 2026. Each tool counts tokens its own way, so compare within a row. Small benchmark; your results will vary. [Method, per-task results and caveats](docs/benchmark-results.md#agent-sessions) · [raw data](benchmarks/published/).</sub>
 
-## Other benchmarks
+### Other benchmarks, with the Jev ranker
 
 | Benchmark | What it tests | Oko | Best comparison |
 | --- | --- | --- | --- |
@@ -111,6 +139,9 @@ once with Oko, in the same run. Means per session.
 
 ## Where Oko helps less
 
+- **Without a graphics card, Lupa is too slow.** A search takes over 10 seconds on a processor alone, longer than Oko waits. `oko lupa install` says so and points you to Jev.
+- **It saves tokens, not always fixes.** On SWE-bench Multilingual the fix rate was 2.4 points lower with Oko.
+- **Agents that already search with few calls have less to save.** The Lupa results are from one agent and one LLM.
 - **Cursor's own search is already fast,** so Oko saves less time there: mostly tokens and tool calls.
 - **Duplicated code can mislead it.** When two files hold identical copies of a function, Oko may show the wrong one first; one Astro edit task in our benchmark fails this way.
 - **Big changes across many files:** one search returns five places, so an issue touching many files still needs the agent's own exploring.
@@ -125,12 +156,29 @@ oko stats                     # what ranking has cost you
 
 More in [search options](docs/search.md).
 
+## Commands
+
+| Command | What it is for |
+| --- | --- |
+| `oko setup` | Connect Oko to a coding tool in a project |
+| `oko lupa install` | Download Lupa, the local ranking model (once per computer) |
+| `oko lupa status` · `start` · `stop` · `idle` | See or control Lupa; it starts and stops by itself |
+| `oko ranker` · `oko ranker jev` | Show or switch the ranking model: Lupa (default) or Jev |
+| `oko ask "question"` | Search a project from the terminal |
+| `oko rank --input items.json "question"` | Rank documents of your own |
+| `oko upgrade` | Install the latest Oko release |
+| `oko auth login` · `status` · `logout` | Save or remove a TypeSafe key (only for the Jev ranker) |
+| `oko stats` | What Jev ranking has cost you |
+
+Every command and its options: [Commands](docs/commands.md), or `oko --help`.
+
 ## How it works
 
 Oko searches your project locally (keywords, symbols and file structure), then
-asks [Jev](https://typesafe.ai/), TypeSafe AI's relevance model, which of the
+asks [Lupa](docs/lupa.md), a small model running on your machine, which of the
 candidates actually answer the question, and returns those excerpts with exact
-line numbers. `oko setup` connects it to your tool as an MCP server, adds short
+line numbers. Oko starts Lupa when a search needs it and Lupa stops itself after
+an hour without one. `oko setup` connects it to your tool as an MCP server, adds short
 guidance to the instructions your tool reads, and installs a hook that answers a
 code question as you send it.
 [What setup changes](docs/mcp.md#set-up-a-project) · [Privacy](docs/privacy.md).
@@ -140,8 +188,11 @@ code question as you send it.
 | I want to… | Guide |
 | --- | --- |
 | Install, upgrade or troubleshoot | [Installation](docs/installation.md) |
+| See every command and its options | [Commands](docs/commands.md) |
 | Connect a tool by hand, or understand the MCP tool | [Client setup](docs/clients.md) · [MCP reference](docs/mcp.md) |
+| Install, start or stop Lupa, the local ranking model | [Lupa](docs/lupa.md) |
 | Configure keys, `.env` or caching | [Configuration](docs/configuration.md) |
+| Capture ranking, response-fitting and session-memory decisions locally | [Diagnostic capture](docs/diagnostics.md) |
 | Search from the terminal, or rank my own documents | [Search](docs/search.md) · [Document ranking](docs/ranking.md) |
 | See every benchmark and how it was run | [Benchmark results](docs/benchmark-results.md) |
 | Know what leaves my machine | [Privacy](docs/privacy.md) |

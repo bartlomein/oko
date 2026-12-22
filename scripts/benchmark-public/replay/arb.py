@@ -147,8 +147,11 @@ def ranked(packet, workspace):
     shown = [(e['path'], e['startLine'], e['endLine']) for kind in ('results', 'related')
              for e in packet.get(kind) or []]
     rest = sorted(retrieval.get('candidates') or [], key=lambda c: -(c.get('score') or 0))
+    order = shown + [(c['path'], c['startLine'], c['endLine']) for c in rest]
+    if retrieval.get('finalOrder') == 'score':  # this reranker's final order is by score alone (Jev's: never)
+        order = order[len(shown):] + shown  # shown code nobody scored (a pinned definition) still counts, last
     chunks, seen, lines = [], set(), {}
-    for span in shown + [(c['path'], c['startLine'], c['endLine']) for c in rest]:
+    for span in order:
         if span in seen:
             continue
         seen.add(span)

@@ -165,6 +165,30 @@ pub fn chunk_lines(chunk: &Chunk) -> Option<impl Iterator<Item = (usize, &str)>>
             .map(move |(offset, text)| (chunk.start_line + offset, text)),
     )
 }
+/// One file's lines by number, rebuilt from the chunks of `path`. `None`
+/// when a chunk's text does not match its line range, two chunks disagree
+/// about a line, the chunks hold more than `max_bytes`, or `deadline` passes.
+pub fn file_lines<'a>(
+    corpus: &'a [Chunk],
+    path: &str,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+) -> Option<std::collections::BTreeMap<usize, &'a str>> {
+    let mut lines = std::collections::BTreeMap::new();
+    let mut bytes = 0usize;
+    for chunk in corpus.iter().filter(|chunk| chunk.path == path) {
+        bytes += chunk.text.len();
+        if bytes > max_bytes || deadline.is_some_and(|end| std::time::Instant::now() > end) {
+            return None;
+        }
+        for (line, text) in chunk_lines(chunk)? {
+            if lines.insert(line, text).is_some_and(|old| old != text) {
+                return None;
+            }
+        }
+    }
+    Some(lines)
+}
 
 pub fn is_test_path(path: &str) -> bool {
     patterns().test_path.is_match(path)

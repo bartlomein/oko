@@ -272,8 +272,7 @@ impl WorkspaceCache {
                 .as_ref()
                 .is_none_or(|watcher| watcher.root() != root)
         {
-            // Register before the initial full scan so edits during startup
-            // remain pending instead of falling into a watch-registration gap.
+            // Scan fully until native registration finishes and once again at handoff.
             self.watching = Some(watch::WorkspaceWatch::new(&root));
         }
         // Deserialization can overlap fresh reads, but no disk data is used

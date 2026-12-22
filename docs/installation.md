@@ -63,9 +63,15 @@ choose another `OKO_BIN_DIR`. The bundled ripgrep remains beside Oko; your exist
 `rg` command is unchanged. Previous successful installations remain under
 `OKO_INSTALL_DIR/releases`.
 
-The installer does not request your key, configure coding clients, or edit shell
-startup files. It prints a PATH command if needed. Add that line to your shell
-configuration and run it in your current terminal. No root access is required.
+The installer does not download Lupa, request a key, configure coding clients,
+or edit shell startup files. It prints a PATH command if needed. Add that line
+to your shell configuration and run it in your current terminal. No root access
+is required.
+
+Lupa, the model that ranks results, is a separate download: `oko setup` offers
+it the first time, and `oko lupa install` does the same by hand. It is free,
+runs on your computer and needs no account or key. Until it is installed,
+searches still work and come back in keyword order. See [lupa](lupa.md).
 
 ## Manual download
 
@@ -111,7 +117,9 @@ found, ensure Cargo’s bin directory (`~/.cargo/bin` by default) is on PATH.
 A private repository requires GitHub access; public cloning will work after the
 repository is made public.
 
-Next, run `oko auth login` to save your TypeSafe key, or keep using `--no-jev`.
+Next, run `oko lupa install` to download Lupa, the ranking model
+([lupa](lupa.md)), or keep using `--no-jev`. To use TypeSafe's hosted Jev
+instead, run `oko ranker jev` and `oko auth login` to save your TypeSafe key.
 Return to the [quick start](../README.md#quick-start).
 
 ## Upgrade
@@ -135,9 +143,11 @@ the way the install script does (the archive against the release's
    project whose folder is gone is dropped from the list.
 
 Start new agent sessions afterwards; open ones keep the old version until
-restarted. On macOS, the first run of the new copy may ask to read your saved
-TypeSafe key: choose **Always Allow**. Saved credentials are separate from the
-binary. Projects set up before 0.7.1 are not on the list: they use the new copy
+restarted. With the Jev ranker on macOS, the first run of the new copy may ask
+to read your saved TypeSafe key: choose **Always Allow**. Saved credentials are
+separate from the binary. If you used Oko with Jev before Lupa became the
+default, you stay on Jev; the next `oko setup` you run asks once whether to
+switch. Projects set up before 0.7.1 are not on the list: they use the new copy
 anyway, but rerun `oko setup` in each once so later upgrades refresh them too.
 For a copy set up with `--install-dir`, run `oko upgrade --install-dir` with the
 same directory.
@@ -282,8 +292,10 @@ binary and the updated search guidance in `AGENTS.md`.
 | --- | --- |
 | `oko: command not found` | Add the installation directory to PATH, or invoke the executable by its full path. |
 | macOS blocks the executable | The builds are unsigned. Use [Apple’s per-app approval steps](https://support.apple.com/en-us/102445). |
-| Missing TypeSafe key | Run `oko auth login`; check `oko auth status` for an overriding shell or `.env` value. |
-| Credential store unavailable on Linux | Set `TYPESAFE_API_KEY` in the server environment or the project’s ignored `.env`. See [configuration](configuration.md). |
+| Searches come back in keyword order | Lupa is not installed or is still starting. Check `oko lupa status`; run `oko lupa install`. See [lupa](lupa.md). |
+| Lupa is slow | Without a graphics card Lupa takes over 10 seconds a search, longer than Oko waits. Switch to Jev with `oko ranker jev` (needs a TypeSafe key). |
+| Missing TypeSafe key | Only with the Jev ranker (`oko ranker` shows which is in use). Run `oko auth login`; check `oko auth status` for an overriding shell or `.env` value. |
+| Credential store unavailable on Linux | Only with the Jev ranker. Set `TYPESAFE_API_KEY` in the server environment or the project’s ignored `.env`. See [configuration](configuration.md). |
 | Could not run `rg --files` | Keep the bundled `rg` beside Oko, or install ripgrep on PATH. Check whether `OKO_RIPGREP` overrides that location. |
 
 ## Without changing PATH

@@ -2,9 +2,27 @@
 
 [← Back to Oko](../README.md)
 
+## Ranking model
+
+Lupa ranks Oko's search results by default. It is free, runs on your computer
+and needs no account or key. `oko setup` offers to download it the first time;
+see [lupa](lupa.md) for installing it, turning it on and off, and its settings.
+
+```sh
+oko ranker       # Show which model ranks your results
+oko ranker jev   # Use TypeSafe's hosted Jev (needs a key, below)
+oko ranker lupa  # Back to Lupa
+```
+
+The choice is saved once and applies to every project; `OKO_CONFIG_DIR` moves
+the folder it is saved in. `OKO_RERANKER=jev` (or `lupa`) in the environment
+wins over the saved choice. `OKO_RERANKER=rerank-api` with `OKO_RERANKER_URL`
+points Oko at any server that speaks the Cohere/Jina rerank API.
+
 ## Configuration
 
-Manage your saved TypeSafe AI key:
+A TypeSafe AI key is needed only when Jev is the ranker; Lupa needs none.
+Manage your saved key:
 
 ```sh
 oko auth login   # Save a key, or replace the saved key
@@ -35,8 +53,8 @@ loads `.env` from the directory you run it from, not its installation folder.
 This repository ignores `.env` and `.env.*` except `.env.example`; ensure your
 other projects ignore their `.env` files too.
 
-`TYPESAFE_BASE_URL` and `TYPESAFE_DEFAULT_MODEL` may be set in the process
-environment. Their defaults are `https://api.typesafe.ai` and `jev-latest`.
+For Jev, `TYPESAFE_BASE_URL` and `TYPESAFE_DEFAULT_MODEL` may be set in the
+process environment. Their defaults are `https://api.typesafe.ai` and `jev-latest`.
 These two settings are not read from `.env`.
 
 Code search automatically caches prepared search data in the operating system's
@@ -76,15 +94,15 @@ does not add cache files to the repository it is searching. Cache files contain
 source-derived search features and identifiers; keep the directory private.
 They are disposable: missing, incompatible, damaged, or
 unwritable caches fall back to preparing current files. Caching does not change
-ranking or remove Jev requests.
+ranking or remove ranking requests.
 
 An MCP server prepares its root in the background at startup so the first search
 is a memory hit; set `OKO_NO_PREWARM=1` to defer that work to the first search.
 See [startup preparation](mcp.md#startup-preparation).
 
-Set `OKO_JEV_TIMEOUT_MS` (500–10000, default 4000) to change how long an MCP
-search waits for Jev before returning labelled keyword matches instead; see the
-[MCP reference](mcp.md).
+Set `OKO_JEV_TIMEOUT_MS` (500–10000, default 4000 with Jev) to change how long
+an MCP search waits for the ranking model before returning labelled keyword
+matches instead; see the [MCP reference](mcp.md).
 
 Set `OKO_NO_UPDATE_CHECK=1` to stop the daily check for a newer release and its
 notice (see [upgrading](installation.md#upgrade)); CI environments and

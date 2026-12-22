@@ -28,6 +28,7 @@ CONDITIONS = ('native', 'cold', 'warm')
 ENGINE_CONDITIONS = {'native': 'native', 'cold': 'oko-cold', 'warm': 'oko-warm'}
 CACHE_POLICY = 'cold-vs-prebuilt-disk-v1'
 SUITE = 'legacy'
+LUPA_URL = 'http://127.0.0.1:8732'  # lupa/scripts/serve.py's default port
 # Frozen per-commit builds and the validator dependency are shared by every
 # suite that compares builds, so a smoke run never rebuilds what branch built.
 BUILD_STATE = PROJECT / 'benchmarks/results/public-branch'
@@ -181,6 +182,66 @@ SESSION_SCRATCH = ('cache', 'harness-config')
 MIN_FREE_BYTES = 5 * 1024**3
 
 
+def lupa_state(url):
+    """The local Lupa server's /health, which must be in its served-as-default state (kind guess on, no hint, raw scores)."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url.rstrip('/') + '/health', timeout=5) as response:
+            health = json.loads(response.read())
+    except OSError as error:
+        raise RuntimeError(f'Lupa server not reachable at {url} ({error}); start lupa/scripts/serve.py')
+    if health.get('guess') is not True or health.get('hint') is not None or health.get('calibrated'):
+        raise RuntimeError(f'Lupa server is not in its default state (guess on, no hint, raw scores): {health}')
+    return {'model': health.get('model'), 'engine': health.get('engine'), 'calls': health.get('calls')}
+
+
+def rerank_check(trial):
+    """Per session, from Oko's own metrics file: how each search was ordered and how many reranker calls it made."""
+    searches, orders, calls = 0, {}, 0
+    # The prompt hook's line has no 'ranking' (Nov 20: its timed-out calls were missed): count its decision,
+    # every per-question keyword fallback and every failed ranking call on its own.
+    prefetch = {'decisions': {}, 'fallbacks': {}, 'callErrors': {}}
+    path = Path(trial) / 'oko-metrics.jsonl'
+    for line in path.read_text().splitlines() if path.is_file() else []:
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        retrieval = value.get('retrieval') or {}
+        made = retrieval.get('jevCalls') or []
+        if value.get('prefetch'):
+            decision = f"{value['prefetch'].get('decision')}/{value['prefetch'].get('reason')}"
+            prefetch['decisions'][decision] = prefetch['decisions'].get(decision, 0) + 1
+            for question in retrieval.get('questions') or []:
+                if question.get('lexicalFallback'):
+                    prefetch['fallbacks'][question['lexicalFallback']] = prefetch['fallbacks'].get(question['lexicalFallback'], 0) + 1
+            for call in made if isinstance(made, list) else []:
+                if call.get('errorClass'):
+                    prefetch['callErrors'][call['errorClass']] = prefetch['callErrors'].get(call['errorClass'], 0) + 1
+        if value.get('prefetch') or 'ranking' in value:  # a prompt-hook answer carries both: count its calls once
+            calls += made if isinstance(made, int) else len(made)
+        if 'ranking' not in value:
+            continue
+        searches += 1
+        key = f"{value.get('ranking')}/{value.get('reranker')}"
+        orders[key] = orders.get(key, 0) + 1
+    return {'searches': searches, 'orders': orders, 'rerankerCalls': calls, 'prefetch': prefetch}
+
+
+def rerank_problem(check, lupa):
+    """Why a Lupa-arm session cannot count as Lupa, or None."""
+    bad = {k: v for k, v in check['orders'].items() if not k.startswith('jev/') or k.split('/', 1)[1] not in ('lupa', 'None')}
+    if bad:
+        return f'Lupa arm: searches not reranked by Lupa: {bad}'
+    if check['searches'] and lupa['calls'] < 1:
+        return 'Lupa arm: Oko searched but the Lupa server got no call'
+    if lupa['calls'] < check['rerankerCalls']:
+        return f"Lupa arm: Oko made {check['rerankerCalls']} reranker calls, the Lupa server saw {lupa['calls']}"
+    return None
+
+
 def discard_scratch(trial):
     for name in SESSION_SCRATCH:
         shutil.rmtree(Path(trial) / name, ignore_errors=True)
@@ -202,7 +263,19 @@ def state(repo):
     return {'commit': engine.git(repo, 'rev-parse', 'HEAD').decode().strip(), 'status': engine.git(repo, 'status', '--porcelain').decode()}
 
 
-def validate(task, work):
+def validate(task, work, baseline=None):
+    if task.get('check') == 'reference':
+        # Tasks taken from the twenty and documenso suites (one-constant edits) keep their own rule:
+        # the edited file must equal the original with the reference patch applied. Nothing is executed.
+        start = time.monotonic()
+        if baseline is None:
+            raise ValueError('A reference-checked task needs the original file text: ' + task['id'])
+        golden = baseline
+        for change in task['replacements']:
+            golden = golden.replace(change['old'], change['new'], 1)
+        actual = (Path(work) / task['path']).read_text()
+        return {'passed': golden != baseline and actual == golden, 'seconds': time.monotonic() - start,
+                'exitCode': None, 'output': 'reference patch ' + ('matched' if actual == golden else 'not matched')}
     # Do not pass provider credentials to post-edit code execution.
     env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'TMPDIR', 'SYSTEMROOT', 'RUSTUP_HOME', 'CARGO_HOME')}
     env['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -245,9 +318,10 @@ def fixture_check(repo, task):
             dest = work / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(repo / name, dest)
-        before = validate(task, work)
+        original = (repo / task['path']).read_text()
+        before = validate(task, work, original)
         reference(task, work)
-        after = validate(task, work)
+        after = validate(task, work, original)
         if before['passed'] or not after['passed']:
             raise RuntimeError('Fixture must fail before and pass after: ' + task['id'] + '\n' + json.dumps({'before': before, 'after': after}))
         return {'id': task['id'], 'baseline': before, 'reference': after}
@@ -256,7 +330,7 @@ def fixture_check(repo, task):
 def prepare(args):
     if compares_builds():
         from builds import prepare_builds
-        if SUITE == 'pi':
+        if SUITE == 'pi' or getattr(args, 'working_tree', False):
             from builds import prepare_working_build
             builds = {'current': prepare_working_build(PROJECT, BUILD_STATE)}
         else:
@@ -295,7 +369,11 @@ def prepare(args):
                         effort=args.effort, timeoutSeconds=args.timeout, oko=str(args.oko.resolve()),
                         rg=shutil.which('rg'), jevModel='jev-1.13.0', archiveSha256=digest(archive),
                         okoSha256=digest(args.oko), tasksSha256=digest(FIXTURE), implementationSha256=implementation_digest(),
-                        isolation=engine.ISOLATION_VERSION)
+                        isolation=engine.ISOLATION_VERSION, reranker=getattr(args, 'reranker', 'jev'))
+        if getattr(args, 'reranker', 'jev') == 'lupa':
+            # Frozen: the server every Lupa session must find (model and engine), checked again before each session.
+            server = lupa_state(getattr(args, 'lupa_url', LUPA_URL))
+            settings.update(rerankerUrl=getattr(args, 'lupa_url', LUPA_URL), lupaServer={'model': server['model'], 'engine': server['engine']})
         if compares_builds():
             settings.update(builds=builds, suite=SUITE, repeats=args.repeats, conditions=list(CONDITIONS),
                             guidanceSha256=digest(GUIDANCE),
@@ -505,7 +583,12 @@ def grade(task, work, final):
         import re
         answers = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', final.strip()))['results']
         # Require every anchor, including both locations on tracing tasks.
-        covered = [any(a['path'] == e['path'] and a['startLine'] <= e['startLine'] and a['endLine'] >= e['endLine'] for a in answers) for e in task['expected']]
+        if task.get('match') == 'overlap':
+            # Tasks taken from the twenty and documenso suites keep their own rule: an answer range that
+            # touches the anchor counts (their anchors are whole definitions, not single decisions).
+            covered = [any(a['path'] == e['path'] and a['startLine'] <= e['endLine'] and a['endLine'] >= e['startLine'] for a in answers) for e in task['expected']]
+        else:
+            covered = [any(a['path'] == e['path'] and a['startLine'] <= e['startLine'] and a['endLine'] >= e['endLine'] for a in answers) for e in task['expected']]
         return {**result, 'anchorsCovered': covered, 'passed': all(covered)}
     changed = engine.git(work, 'diff', 'HEAD', '--name-only').decode().splitlines()
     extras = engine.git(work, 'ls-files', '--others').decode().splitlines()
@@ -516,7 +599,7 @@ def grade(task, work, final):
     baseline = engine.git(work, 'show', 'HEAD:' + task['path']).decode()
     if not within_edit_scope(baseline, path.read_text(), task.get('allowedRanges', task['allowedLines'])):
         return {'passed': False, 'reason': 'Changes outside the requested implementation; review required'}
-    result = validate(task, work)
+    result = validate(task, work, baseline)
     save(work.parent / 'validation.json', result)
     return {'passed': result['passed'] and task['path'] in changed, 'behaviorTestsPassed': result['passed'],
             'validationSeconds': result['seconds'], 'unexpectedFiles': unexpected,
@@ -545,6 +628,12 @@ def verify_settings(args, schedule):
                 raise RuntimeError('Frozen artifact changed; prepare again: '+str(path))
         if s['implementationSha256'] != implementation_digest() or s['isolation'] != engine.ISOLATION_VERSION:
             raise RuntimeError('Runner changed; prepare again')
+        if s.get('reranker', 'jev') != getattr(args, 'reranker', 'jev') or (getattr(args, 'reranker', 'jev') == 'lupa' and s.get('rerankerUrl') != getattr(args, 'lupa_url', LUPA_URL)):
+            raise RuntimeError('Frozen reranker changed; prepare again')
+        if getattr(args, 'reranker', 'jev') == 'lupa':
+            server = lupa_state(getattr(args, 'lupa_url', LUPA_URL))
+            if {'model': server['model'], 'engine': server['engine']} != s['lupaServer']:
+                raise RuntimeError(f"Lupa server changed since preparation: {server} vs {s['lupaServer']}")
         if compares_builds():
             if s['repeats'] != args.repeats or s['cachePolicy'] != args.cache_policy:
                 raise RuntimeError('Frozen repetitions/cache policy changed; prepare again')
@@ -616,7 +705,25 @@ def execute(args, schedule):
                 # Never silently repeat a possibly billed interrupted session.
                 raise RuntimeError('Existing unrecorded session requires inspection: '+str(trial))
             print(f'START {i}/{len(schedule)} {name} {task["id"]} {client} condition={condition}',flush=True)
+            lupa_before=None
+            if getattr(args, 'reranker', 'jev')=='lupa' and condition!='native':
+                lupa_before=lupa_state(getattr(args, 'lupa_url', LUPA_URL))
+                if {'model':lupa_before['model'],'engine':lupa_before['engine']}!=settings[name]['lupaServer']:
+                    raise RuntimeError(f"Lupa server changed: {lupa_before} vs {settings[name]['lupaServer']}")
             row=engine.run_one({**task,'repositoryName':name,'cacheCondition':condition},client,engine_condition,trials,i)
+            if lupa_before is not None:
+                # Every search must have been reranked by this Lupa server: its call count rose, no Oko search
+                # fell back to keyword order, and Jev was unreachable (oko-server.py drops its key and address).
+                lupa_after=lupa_state(getattr(args, 'lupa_url', LUPA_URL))
+                row['lupa']={'model':lupa_after['model'],'engine':lupa_after['engine'],
+                             'callsBefore':lupa_before['calls'],'callsAfter':lupa_after['calls'],
+                             'calls':lupa_after['calls']-lupa_before['calls']}
+                row['rerankCheck']=rerank_check(row['artifact'])
+                problem=rerank_problem(row['rerankCheck'],row['lupa'])
+                if problem:
+                    row['lupaError']=problem
+                    row['error']=problem
+                    row['errorType']='infrastructure'
             row['repository']=name
             row['condition']=condition
             row['repetition']=task.get('repetition',1)
@@ -643,6 +750,8 @@ def execute(args, schedule):
             if row.get('exitCode') != 0 or not row.get('complete') or row.get('providerErrors'):
                 row['error']='Incomplete/failed client session; inspect logs'
                 row['errorType']='infrastructure'
+            if row.get('lupaError'):
+                row['error'],row['errorType']=row['lupaError'],'infrastructure'
             row['tokenBreakdown']=token_breakdown(row)
             row['measurements']=measurements(row)
             save(Path(row['artifact'])/'result.json',row)
@@ -739,20 +848,34 @@ def main():
                    help='Branch suite: native search against the current build with guidance and the prompt hook')
     p.add_argument('--skip-previous',action='store_true',
                    help='Branch suite with --guided: run native, current and guided only')
+    p.add_argument('--set',choices=('second',),
+                   help='Branch suite: run another task file (tasks-<set>.json) with its own results folder (public-<set>); frozen builds are shared with the branch suite')
     p.add_argument('--tasks',help='Smoke suite only: comma-separated branch task ids (default: '+','.join(SMOKE_TASKS)+')')
     p.add_argument('--repeats',type=int)
     p.add_argument('--cache-policy',choices=('cold','warm'),default='warm')
     p.add_argument('--baseline-ref',default='main')
     p.add_argument('--current-ref',default='HEAD')
+    p.add_argument('--reranker',choices=('jev','lupa'),default='jev',
+                   help='Branch suite: lupa = every Oko reranks with a local Lupa server (lupa/scripts/serve.py) and Jev is never reached; needs --working-tree')
+    p.add_argument('--lupa-url',default=LUPA_URL)
+    p.add_argument('--working-tree',action='store_true',
+                   help='Branch suite: the current build is the working source (uncommitted changes included), not --current-ref')
+    p.add_argument('--skip-native',action='store_true',
+                   help='With --native-compare: only the prompt-hook condition (native search compared from an earlier run)')
     args=p.parse_args()
     SUITE=args.suite
     args.clients=(args.clients or ('pi' if SUITE=='pi' else 'claude' if SUITE=='smoke' else ','.join(CLIENTS))).split(',')
     if args.tasks and SUITE!='smoke':p.error('--tasks requires --suite smoke')
+    if args.set and SUITE!='branch':p.error('--set requires --suite branch')
     args.repeats=args.repeats if args.repeats is not None else (3 if compares_builds() else 1)
     if args.repeats<1:p.error('Repeats must be positive')
     if SUITE=='branch':
         STATE=PROJECT/'benchmarks/results/public-branch'
         FIXTURE=ROOT/'tasks-branch.json'
+        if args.set:
+            # Another prompt set on the same machinery: its own task file and results folder.
+            STATE=PROJECT/('benchmarks/results/public-'+args.set)
+            FIXTURE=ROOT/('tasks-'+args.set+'.json')
         REPOSITORIES=json.loads(FIXTURE.read_text())['repositories']
         CONDITIONS=('native','previous','current')
         ENGINE_CONDITIONS={'native':'native','previous':'oko-'+args.cache_policy,'current':'oko-'+args.cache_policy}
@@ -803,6 +926,13 @@ def main():
             p.error('--native-compare is its own branch-suite condition set')
         CONDITIONS=('native',PREFETCH)
         ENGINE_CONDITIONS={'native':'native',PREFETCH:'oko-'+args.cache_policy}
+        if args.skip_native:
+            CONDITIONS=(PREFETCH,)
+            ENGINE_CONDITIONS={PREFETCH:'oko-'+args.cache_policy}
+    if args.skip_native and not args.native_compare:p.error('--skip-native requires --native-compare')
+    if args.working_tree and SUITE!='branch':p.error('--working-tree requires --suite branch')
+    if args.reranker=='lupa' and not (SUITE=='branch' and args.working_tree):
+        p.error('--reranker lupa needs --suite branch --working-tree (committed builds have no Lupa backend)')
     if not args.clients or len(set(args.clients))!=len(args.clients) or any(c not in SUPPORTED_CLIENTS for c in args.clients):p.error('Invalid clients')
     if args.timeout<1:p.error('Timeout must be positive')
     if args.resume and not args.execute:p.error('--resume requires --execute')

@@ -91,9 +91,14 @@ files with no definitions, use a declaration heuristic for sections of up to 120
 lines and 40-line windows elsewhere. Results preserve source text, relative
 paths, and inclusive 1-based line ranges.
 
-Normal `ask` sends the question and up to 60 shortlisted code chunks to TypeSafe
-AI for an initial Jev request. Two more requests run at the same time, so they
-add no wait beyond the slowest of the three:
+With Lupa, the default ranker, the shortlist is ranked on your computer and
+nothing is sent anywhere; see [lupa](lupa.md). Until Lupa is installed, `ask`
+says so and returns keyword order. The request details below are for Jev
+(`oko ranker jev`).
+
+With Jev, normal `ask` sends the question and up to 60 shortlisted code chunks to
+TypeSafe AI for an initial Jev request. Two more requests run at the same time,
+so they add no wait beyond the slowest of the three:
 
 - **Connected files.** Up to 30 chunks from files the shortlist lacks but that are
   one hop from its strongest matches or from a file the question names: the test
@@ -127,17 +132,17 @@ reuses the captured snapshot and prepared index; recovery does not rescan files.
 An identical-evidence retry is skipped. Genuine misses can still return nothing.
 Deep mode retains its existing investigation budget; generic `rank` is unchanged.
 
-It never sends the full repository: at most 150 chunks per search, in three
-requests. Each request is limited to 32,000 bytes before the model field is added. This is a byte budget, not a token count. Requests have
+With Jev, Oko never sends the full repository: at most 150 chunks per search, in
+three requests. Each request is limited to 32,000 bytes before the model field is added. This is a byte budget, not a token count. Requests have
 a 10-second timeout; HTTP errors are not retried. MCP retrieval metadata (written
 to `OKO_METRICS_FILE`, not returned to the agent) includes
 `attempts`, `recoveryCandidates`, and `recovered`. `requestBytes`, `previewMs`, and
 `rerankMs` sum both attempts; `rankedCandidates` and `omittedCandidates` describe
 the initial attempt. Recovery can therefore add one provider request and up to
 another request timeout only on an empty first result.
-Missing credentials or provider failures exit nonzero.
+With Jev, missing credentials or provider failures exit nonzero.
 
-`--no-jev` skips the API and returns lexical ranking. JSON goes to stdout;
+`--no-jev` skips the ranking model, Lupa or Jev, and returns lexical ranking. JSON goes to stdout;
 diagnostics go to stderr. Intent-aware instructions refine the default code ranking.
 
 ## Jev-only investigation
@@ -147,7 +152,9 @@ oko ask --deep --max-steps 5 "Where is authentication handled?"
 oko ask --deep --json "Where are optional values interpolated?"
 ```
 
-`--deep` adds a search/read/decision loop using the same `TYPESAFE_API_KEY`.
+`--deep` needs Jev as the ranker (`oko ranker jev`, or `OKO_RERANKER=jev` in the
+environment). It adds a search/read/decision loop using the same
+`TYPESAFE_API_KEY`.
 No Codex, OpenCode, OpenAI or Anthropic connection is used. Normal `ask` remains
 the fast single-pass path.
 

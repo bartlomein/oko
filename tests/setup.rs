@@ -6,7 +6,11 @@ use std::{
 };
 use toml_edit::DocumentMut;
 fn setup(exe: &Path, root: &Path, install: &Path, extra: &[&str]) -> Output {
-    Command::new(exe)
+    setup_command(exe, root, install, extra).output().unwrap()
+}
+fn setup_command(exe: &Path, root: &Path, install: &Path, extra: &[&str]) -> Command {
+    let mut command = Command::new(exe);
+    command
         .arg("setup")
         .arg("--root")
         .arg(root)
@@ -14,9 +18,14 @@ fn setup(exe: &Path, root: &Path, install: &Path, extra: &[&str]) -> Output {
         .arg(install)
         .args(extra)
         .env_remove("TYPESAFE_API_KEY")
+        .env_remove("OKO_RERANKER")
+        .env_remove("OKO_RERANKER_URL")
         .env("TYPESAFE_BASE_URL", "http://127.0.0.1:1")
-        .output()
-        .unwrap()
+        // Never this computer's own Lupa or saved choices: no test starts a
+        // model server or follows the developer's `oko ranker`.
+        .env("OKO_LUPA_HOME", install.join("no-lupa-here"))
+        .env("OKO_CONFIG_DIR", install.join("config"));
+    command
 }
 fn executable() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_oko"))
@@ -196,10 +205,70 @@ fn malformed_guidance_and_empty_credentials_leave_config_unchanged() {
     assert!(!root.join(".codex/config.toml").exists());
     fs::remove_file(root.join("AGENTS.md")).unwrap();
     fs::write(root.join(".env"), "TYPESAFE_API_KEY=\n").unwrap();
-    let output = setup(executable(), &root, &install, &[]);
+    // The key matters only where Jev is the reranker.
+    let output = setup_command(executable(), &root, &install, &[])
+        .env("OKO_RERANKER", "jev")
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("empty TYPESAFE_API_KEY"));
     assert!(!root.join(".codex/config.toml").exists());
+}
+#[test]
+fn someone_who_ranks_with_jev_stays_on_jev_until_setup_can_ask() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join(".env"), "TYPESAFE_API_KEY=a-key\n").unwrap();
+    let install = temp.path().join("bin");
+    // As `oko upgrade` runs it: no terminal to ask in.
+    let output = setup(
+        executable(),
+        &root,
+        &install,
+        &["--client", "codex", "--quiet"],
+    );
+    assert_ok(&output);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(install.join("config/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["ranker"], "jev");
+    assert_eq!(saved["asked"], false);
+    // Jev's instructions, not Lupa's short ones.
+    let guidance = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(guidance.contains("| Looking for | Use |"), "{guidance}");
+    // A new user, with no key, is left on the default and nothing is saved.
+    let other = temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    // An empty override hides any key saved on the machine running this test.
+    fs::write(other.join(".env"), "TYPESAFE_API_KEY=\n").unwrap();
+    let fresh = temp.path().join("fresh-bin");
+    assert_ok(&setup(
+        executable(),
+        &other,
+        &fresh,
+        &["--client", "codex", "--quiet"],
+    ));
+    assert!(!fresh.join("config/settings.json").exists());
+}
+#[test]
+fn lupa_needs_no_key_and_setup_says_when_it_is_not_installed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let output = setup_command(
+        executable(),
+        &root,
+        &temp.path().join("bin"),
+        &["--client", "codex"],
+    )
+    .env("OKO_RERANKER", "lupa")
+    .output()
+    .unwrap();
+    assert_ok(&output);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("oko lupa install"), "{said}");
+    assert!(!said.contains("TypeSafe key"), "{said}");
+    assert!(root.join(".codex/config.toml").exists());
 }
 #[cfg(unix)]
 #[test]

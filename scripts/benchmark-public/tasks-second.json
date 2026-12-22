@@ -1,0 +1,1105 @@
+{
+ "suite": "second",
+ "repositories": [
+  {
+   "name": "astro",
+   "commit": "db2eaf17ce84a5f75c5eab30f4ae15af32de1a13",
+   "repository": "git@github.com:withastro/astro.git",
+   "tasks": [
+    {
+     "id": "astro-internal-path",
+     "kind": "search",
+     "question": "Where does Astro identify internal paths that should be excluded from normal URL handling, including backslash-prefixed host-like paths?",
+     "expected": [
+      {
+       "path": "packages/internal-helpers/src/path.ts",
+       "startLine": 91,
+       "endLine": 92,
+       "sha256": "cd5c71c72f057ffef43aa00ebfb5662ce605cf55015efd43b1a6c93f5d2b8282"
+      }
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "astro-slash-redirect",
+     "kind": "search",
+     "question": "Trace incoming trailing-slash redirects: show where the main request handler invokes the redirect handler and where that handler chooses the HTTP status and preserves the query string. Return both implementation locations.",
+     "expected": [
+      {
+       "path": "packages/astro/src/core/routing/handler.ts",
+       "startLine": 73,
+       "endLine": 75,
+       "sha256": "d2a52c5beea8ded28200eaa64055e54fbb9c62b964aab215736ac08a6d7619f8"
+      },
+      {
+       "path": "packages/astro/src/core/routing/trailing-slash-handler.ts",
+       "startLine": 32,
+       "endLine": 36,
+       "sha256": "429aa820ee0cfb5b27e5c92497c4469b7a1dbc791252fe91da037e40bf6cdb63"
+      }
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "astro-query-delimiter",
+     "kind": "edit",
+     "question": "Fix the shared path helper that removes query strings: remove everything from the FIRST question mark onward, including when the question mark is the first character. For example, /docs?q=a?b becomes /docs and ?q=a becomes an empty string. Preserve paths without a question mark and leave other helpers unchanged.",
+     "path": "packages/internal-helpers/src/path.ts",
+     "replacements": [
+      {
+       "old": "const index = path.lastIndexOf('?');\n\treturn index > 0 ? path.substring(0, index) : path;",
+       "new": "const index = path.indexOf('?');\n\treturn index >= 0 ? path.substring(0, index) : path;"
+      }
+     ],
+     "sha256": "cd5c71c72f057ffef43aa00ebfb5662ce605cf55015efd43b1a6c93f5d2b8282",
+     "allowedLines": [
+      115,
+      118
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "astro-file-extension",
+     "kind": "edit",
+     "question": "Fix the shared helper that removes a file extension so a dot in a parent directory is not treated as the file extension. Preserve extensionless basenames and dotfiles such as .env and /a/.env; still remove the final extension from /a.b/file.txt, archive.tar.gz, and .env.local. Treat forward slash as the path separator. Leave other helpers unchanged.",
+     "path": "packages/internal-helpers/src/path.ts",
+     "replacements": [
+      {
+       "old": "return idx === -1 ? path : path.slice(0, idx);",
+       "new": "return idx <= path.lastIndexOf('/') + 1 ? path : path.slice(0, idx);"
+      }
+     ],
+     "sha256": "cd5c71c72f057ffef43aa00ebfb5662ce605cf55015efd43b1a6c93f5d2b8282",
+     "allowedLines": [
+      110,
+      113
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    }
+   ]
+  },
+  {
+   "name": "httpx",
+   "commit": "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+   "repository": "git@github.com:encode/httpx.git",
+   "tasks": [
+    {
+     "id": "httpx-proxy-priority",
+     "kind": "search",
+     "question": "Where does HTTPX order URL patterns from most specific to least specific, preferring explicit ports, then longer hostnames, then longer schemes?",
+     "expected": [
+      {
+       "path": "httpx/_utils.py",
+       "startLine": 206,
+       "endLine": 217,
+       "sha256": "fd355ea802afc4990a1ddcfb74579be2cd0b66a41781e1645d281f88704aff5a"
+      }
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "httpx-multipart-length",
+     "kind": "search",
+     "question": "Trace how multipart request encoding decides between Content-Length and chunked Transfer-Encoding when a file length is unknown. Return the encoder entry point and the multipart stream implementation that calculates the length and selects headers.",
+     "expected": [
+      {
+       "path": "httpx/_content.py",
+       "startLine": 152,
+       "endLine": 157,
+       "sha256": "2c61b3ac94d1dcebcde0c6f519554d2d7917247fbaa0a97002db4ef69e70ff28"
+      },
+      {
+       "path": "httpx/_multipart.py",
+       "startLine": 265,
+       "endLine": 292,
+       "sha256": "28e1c465997aa28860f663da2b2caedf8e6aab5ac92e0df94d41b7600cd70776"
+      }
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "httpx-empty-unquote",
+     "kind": "edit",
+     "question": "Make the utility that removes surrounding double quotes safe for empty strings and lone double quotes. Both must be returned unchanged. A pair of double quotes should still become an empty string, a double-quoted value should lose its outer quotes, and unquoted or single-quoted values must remain unchanged.",
+     "path": "httpx/_utils.py",
+     "replacements": [
+      {
+       "old": "return value[1:-1] if value[0] == value[-1] == '\"' else value",
+       "new": "return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '\"' else value"
+      }
+     ],
+     "sha256": "fd355ea802afc4990a1ddcfb74579be2cd0b66a41781e1645d281f88704aff5a",
+     "allowedLines": [
+      91,
+      92
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "httpx-closed-stream",
+     "kind": "edit",
+     "question": "Make the utility that probes a file-like object length return None instead of raising when given a closed file or closed BytesIO. Handle ValueError from either probing strategy. Preserve the reported total length and current position for open seekable streams; do not read their contents.",
+     "path": "httpx/_utils.py",
+     "replacements": [
+      {
+       "old": "except (AttributeError, OSError):",
+       "new": "except (AttributeError, OSError, ValueError):"
+      }
+     ],
+     "sha256": "fd355ea802afc4990a1ddcfb74579be2cd0b66a41781e1645d281f88704aff5a",
+     "allowedLines": [
+      95,
+      117
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    }
+   ]
+  },
+  {
+   "name": "ripgrep",
+   "commit": "3fce3b5bb0236da2df6d99672afb8a719642eca7",
+   "repository": "git@github.com:BurntSushi/ripgrep.git",
+   "tasks": [
+    {
+     "id": "ripgrep-size-overflow",
+     "kind": "search",
+     "question": "Where are human-readable byte sizes parsed with binary K, M, and G suffixes, and multiplication overflow rejected? Return the parser implementation.",
+     "expected": [
+      {
+       "path": "crates/cli/src/human.rs",
+       "startLine": 80,
+       "endLine": 99,
+       "sha256": "b85f1391a01ccdfed20951cdf07bd641bf190256c48caccfe83f8ec14e2b1636"
+      }
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "ripgrep-hidden-walk",
+     "kind": "search",
+     "question": "Trace how the CLI hidden-file setting reaches the directory traversal builder and then the ignore matcher that rejects hidden directory entries. Return the CLI wiring and the matcher decision.",
+     "expected": [
+      {
+       "path": "crates/core/flags/hiargs.rs",
+       "startLine": 906,
+       "endLine": 906,
+       "sha256": "4269c0129575a379a725d4023382d33277e73bc9928e6c81f5e8fa4824019169"
+      },
+      {
+       "path": "crates/ignore/src/dir.rs",
+       "startLine": 485,
+       "endLine": 494,
+       "sha256": "e2ad00e37e22433feb6f06795e4a7aea6af2a4e06f44f6f56e171377e42f56f3"
+      }
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "ripgrep-lowercase-size",
+     "kind": "edit",
+     "question": "Extend the CLI human-readable byte-size parser to accept lowercase k, m, and g suffixes as aliases of K, M, and G using the same binary multipliers. Preserve plain byte counts, checked overflow, and rejection of unsupported suffixes such as T, KB, and whitespace. Update the parser documentation to mention lowercase aliases. You may also update its invalid-format error message to describe lowercase support; leave other error variants unchanged.",
+     "path": "crates/cli/src/human.rs",
+     "replacements": [
+      {
+       "old": "\"K\" => value.checked_mul",
+       "new": "\"K\" | \"k\" => value.checked_mul"
+      },
+      {
+       "old": "\"M\" => value.checked_mul",
+       "new": "\"M\" | \"m\" => value.checked_mul"
+      },
+      {
+       "old": "\"G\" => value.checked_mul",
+       "new": "\"G\" | \"g\" => value.checked_mul"
+      },
+      {
+       "old": "/// (for gigabyte). If a size suffix is missing, then the size is interpreted",
+       "new": "/// (for gigabyte), including lowercase aliases. If a size suffix is missing, then the size is interpreted"
+      }
+     ],
+     "sha256": "b85f1391a01ccdfed20951cdf07bd641bf190256c48caccfe83f8ec14e2b1636",
+     "allowedLines": [
+      71,
+      100
+     ],
+     "allowedRanges": [
+      [
+       48,
+       54
+      ],
+      [
+       71,
+       100
+      ]
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    },
+    {
+     "id": "ripgrep-size-error-kind",
+     "kind": "edit",
+     "question": "When a human-readable size parsing error is converted into std::io::Error, classify it as InvalidInput instead of Other. Preserve the original parse error as the source and preserve its display message. Do not change which sizes the parser accepts.",
+     "path": "crates/cli/src/human.rs",
+     "replacements": [
+      {
+       "old": "std::io::ErrorKind::Other, size_err",
+       "new": "std::io::ErrorKind::InvalidInput, size_err"
+      }
+     ],
+     "sha256": "b85f1391a01ccdfed20951cdf07bd641bf190256c48caccfe83f8ec14e2b1636",
+     "allowedLines": [
+      65,
+      69
+     ],
+     "part": "A",
+     "source": "benchmark-public/tasks.json"
+    }
+   ]
+  },
+  {
+   "name": "twenty",
+   "commit": "a0a55e326b3963d10b7843f65ba90e558deed7da",
+   "repository": "https://github.com/twentyhq/twenty",
+   "tasks": [
+    {
+     "id": "twenty-search-normalization",
+     "kind": "search",
+     "question": "In the frontend, where is search text normalized to ignore accents and transliterate characters such as \u00f8, \u00e6, and \u00df?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-front/src/utils/normalizeSearchText.ts",
+       "startLine": 1,
+       "endLine": 17,
+       "sha256": "bac34be4bd7eb779de352d5dcde9680caad7537944c516f80ee97eb1141b2d2a"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-search-filter",
+     "kind": "search",
+     "question": "In the frontend, where are items filtered by matching a normalized query against any of their searchable values, while preserving all items for an empty query?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-front/src/utils/filterBySearchQuery.ts",
+       "startLine": 11,
+       "endLine": 28,
+       "sha256": "69c9b492e9239097d3fb7d4671f51df377a7a96b0abf44d53774c811e3f85805"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-rich-text-preview",
+     "kind": "search",
+     "question": "Where does the frontend extract the first nonempty text or link from rich-text blocks, skipping whitespace-only text?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-front/src/modules/blocknote-editor/utils/getFirstNonEmptyLineOfRichText.ts",
+       "startLine": 4,
+       "endLine": 38,
+       "sha256": "323b1a86a303dee1f658ecb8925460734c06ea30b57e3cc6f22cee6f1514017e"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-webhook-empty-row",
+     "kind": "search",
+     "question": "In the webhook settings UI, where is the empty operation row removed when both record and metadata catch-all operations are selected, and otherwise kept at the end?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-front/src/modules/settings/developers/utils/addEmptyOperationIfNecessary.ts",
+       "startLine": 4,
+       "endLine": 29,
+       "sha256": "84b61f03f84920bac42b6d844c1c5fa0698295245da1f468e8cc04b4f8d20ae9"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-metadata-pagination",
+     "kind": "search",
+     "question": "Where does the backend reject metadata REST pagination requests that combine forward and backward cursors, contain non-UUID cursors, or specify fractional limits?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-server/src/engine/api/rest/metadata/utils/parse-metadata-rest-pagination.util.ts",
+       "startLine": 13,
+       "endLine": 50,
+       "sha256": "706be4624f039e1e71b650a1fcbb72adaf7790ac2e4838025e3766f55efaf026"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-gmail-retry-after",
+     "kind": "search",
+     "question": "Where does the backend extract a retry-after timestamp from a Gmail error message and reject invalid or already elapsed timestamps?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-server/src/modules/messaging/message-import-manager/drivers/gmail/utils/parse-gmail-error-retry-after.util.ts",
+       "startLine": 4,
+       "endLine": 24,
+       "sha256": "a3c5c5d81bbea0ee2ea5c6d15249aee5b8219bb2b68aaaba1bb35ff232cf3f33"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-webhook-event-match",
+     "kind": "search",
+     "question": "Where does the backend select configured webhooks whose subscribed operations match an incoming object event name?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-server/src/engine/metadata-modules/webhook/utils/find-webhooks-matching-event-name.util.ts",
+       "startLine": 7,
+       "endLine": 28,
+       "sha256": "ee203f80b7cc9b3e4c2b05cd3b881c9cae7f4f92ecb65ff33a4e17c701fe5e8e"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-send-slot-backoff",
+     "kind": "search",
+     "question": "Where is the retry delay for acquiring an email send slot calculated using exponential backoff, a window-based ceiling, and jitter?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-server/src/modules/emailing/utils/compute-send-slot-backoff-ms.util.ts",
+       "startLine": 3,
+       "endLine": 26,
+       "sha256": "068f74d0c80692cb95915e888f04d51053a732ebc3845a98c95940fdf94a2fc7"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-locale-direction",
+     "kind": "search",
+     "question": "Where does shared code determine right-to-left versus left-to-right text direction from a locale, including locales with region subtags?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-shared/src/translations/utils/getLocaleTextDirection.ts",
+       "startLine": 6,
+       "endLine": 19,
+       "sha256": "80b6ea0148475bea61f4106081a90e13072abff3883e42358bff352169817f93"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-short-number",
+     "kind": "search",
+     "question": "Where does shared code format signed numbers with k, m, or b suffixes, remove trailing decimal zeros, and round across magnitude boundaries?",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "expected": [
+      {
+       "path": "packages/twenty-shared/src/utils/format/formatToShortNumber.ts",
+       "startLine": 1,
+       "endLine": 18,
+       "sha256": "9416066e4b355e9f4342986adf2cc814899514a735aa345057e3b33b11cc0ae3"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "twenty-preview-debounce",
+     "kind": "edit",
+     "question": "In the frontend side-panel record search preview, increase the preview debounce from 200 ms to 300 ms. Preserve the rest of the preview behavior.",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "path": "packages/twenty-front/src/modules/side-panel/pages/search/constants/SearchRecordPreviewDebounceMs.ts",
+     "replacements": [
+      {
+       "old": "SEARCH_RECORD_PREVIEW_DEBOUNCE_MS = 200",
+       "new": "SEARCH_RECORD_PREVIEW_DEBOUNCE_MS = 300"
+      }
+     ],
+     "sha256": "13350cf99f973bc47046744d9b10a7eadf249274b1d1c2c25d68d4251d047153",
+     "allowedLines": [
+      1,
+      1
+     ],
+     "dependencies": [],
+     "check": "reference"
+    },
+    {
+     "id": "twenty-chart-dimming",
+     "kind": "edit",
+     "question": "In frontend chart legend highlighting, increase the opacity of dimmed series from 0.2 to 0.35. Leave the highlighting logic unchanged.",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "path": "packages/twenty-front/src/modules/page-layout/widgets/graph/constants/LegendHighlightDimmedOpacity.constant.ts",
+     "replacements": [
+      {
+       "old": "LEGEND_HIGHLIGHT_DIMMED_OPACITY = 0.2",
+       "new": "LEGEND_HIGHLIGHT_DIMMED_OPACITY = 0.35"
+      }
+     ],
+     "sha256": "bbb46a6a334c56bbca803d17358a552dee54a0ea2005c2120c3a2cfa2157c7c9",
+     "allowedLines": [
+      1,
+      1
+     ],
+     "dependencies": [],
+     "check": "reference"
+    },
+    {
+     "id": "twenty-preview-fields",
+     "kind": "edit",
+     "question": "In the frontend side-panel search record preview, show at most five fields when collapsed instead of seven. Keep the expanded view unchanged.",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "path": "packages/twenty-front/src/modules/side-panel/pages/search/constants/SidePanelSearchRecordPreviewMaxCollapsedFields.ts",
+     "replacements": [
+      {
+       "old": "SIDE_PANEL_SEARCH_RECORD_PREVIEW_MAX_COLLAPSED_FIELDS = 7",
+       "new": "SIDE_PANEL_SEARCH_RECORD_PREVIEW_MAX_COLLAPSED_FIELDS = 5"
+      }
+     ],
+     "sha256": "c1c3e1fbbf5abcafea4215398b64281a03b7d5e34b0954201bd63fbc1ba16b0e",
+     "allowedLines": [
+      1,
+      1
+     ],
+     "dependencies": [],
+     "check": "reference"
+    },
+    {
+     "id": "twenty-email-retry-delay",
+     "kind": "edit",
+     "question": "In the backend email-send retry policy, increase the initial exponential backoff delay from 5 seconds to 10 seconds. Keep the strategy and jitter unchanged.",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "path": "packages/twenty-server/src/engine/core-modules/email/constants/email-send-retry-backoff.constant.ts",
+     "replacements": [
+      {
+       "old": "initialDelayMilliseconds: 5_000",
+       "new": "initialDelayMilliseconds: 10_000"
+      }
+     ],
+     "sha256": "06c93bb0a97e58acbda8249c65f1904e4289ec01f2b6c9ff3cebc9d3906dade4",
+     "allowedLines": [
+      5,
+      5
+     ],
+     "dependencies": [],
+     "check": "reference"
+    },
+    {
+     "id": "twenty-trash-batch",
+     "kind": "edit",
+     "question": "In backend trash cleanup, reduce the cleanup batch size from 1,000 records to 500. Preserve the cleanup selection and deletion behavior.",
+     "part": "A",
+     "source": "benchmark-twenty/tasks.json",
+     "path": "packages/twenty-server/src/engine/trash-cleanup/constants/trash-cleanup-batch-size.constant.ts",
+     "replacements": [
+      {
+       "old": "TRASH_CLEANUP_BATCH_SIZE = 1_000",
+       "new": "TRASH_CLEANUP_BATCH_SIZE = 500"
+      }
+     ],
+     "sha256": "f0ffb335246ef421cdfd4c36dde84a9744ec33e7d1f522ab43b4747efb1138c9",
+     "allowedLines": [
+      1,
+      1
+     ],
+     "dependencies": [],
+     "check": "reference"
+    },
+    {
+     "id": "twenty-workflow-placeholder-resolution",
+     "kind": "search",
+     "question": "In a workflow run, step inputs can contain {{...}} placeholders that are filled in from the run's context. Trace that resolution: where does a string that is exactly one placeholder come back as the looked-up value itself (a number, an object, ...) instead of text, where are an object's keys, not only its values, passed through the same resolution, and where in the path lookup is a path whose last dotted segment is a bare number or a keyword such as true or null (for example items.0) refused?",
+     "expected": [
+      {
+       "path": "packages/twenty-shared/src/utils/variable-resolver.ts",
+       "startLine": 92,
+       "endLine": 94,
+       "sha256": "0e04df78acb2f981dd2fe0213a5070ef3c4f73dde936e4b367ad804a4dbe0937"
+      },
+      {
+       "path": "packages/twenty-shared/src/utils/variable-resolver.ts",
+       "startLine": 53,
+       "endLine": 57,
+       "sha256": "0e04df78acb2f981dd2fe0213a5070ef3c4f73dde936e4b367ad804a4dbe0937"
+      },
+      {
+       "path": "packages/twenty-shared/src/utils/evalFromContext.ts",
+       "startLine": 237,
+       "endLine": 243,
+       "sha256": "2da714a7b69e5e6f62ffc2572335b24c3cf69aa2fcdeec8d2d3e4895ababd692"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "twenty-email-quoted-history-cut",
+     "kind": "search",
+     "question": "When an email is imported, the text saved for it should leave out the earlier messages quoted under the reply. Trace how that quoted history is cut off: for an HTML body, once the content inside known quote containers (such as Gmail's quote block) has been dropped, where is that result discarded in favour of the unstripped text because nothing else was left; in the plain-text heuristic, where does a \"Forwarded message\" banner make the search for a quote header give up so that forwarded content is kept; and where is the text above the detected quote header returned, falling back to the whole message when that part is empty?",
+     "expected": [
+      {
+       "path": "packages/twenty-server/src/modules/messaging/message-import-manager/utils/remove-quoted-markup.util.ts",
+       "startLine": 26,
+       "endLine": 30,
+       "sha256": "489820a5e3d6be6f035bfb4f2c8968af4d07ff6827858f912b4ea528fdbce9a9"
+      },
+      {
+       "path": "packages/twenty-server/src/modules/messaging/message-import-manager/utils/find-quote-header-index.util.ts",
+       "startLine": 56,
+       "endLine": 58,
+       "sha256": "bdd8fec88702ff272b836b56e752db5c62c1fcd705e68aed104646ea1cd9a816"
+      },
+      {
+       "path": "packages/twenty-server/src/modules/messaging/message-import-manager/utils/strip-quoted-history.util.ts",
+       "startLine": 56,
+       "endLine": 60,
+       "sha256": "9574954cf904c75c7e17dc31ae301940b923307adb3793e82211f845b4ef2b2f"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "twenty-stale-unauthenticated-session-guard",
+     "kind": "search",
+     "question": "In the web app, a late \"unauthenticated\" reply to a request that was sent before the user signed in again must not sign the new session out. Trace that guard: where is every outgoing API request tagged with the current session marker, where does the error handling compare a failed request's tag with the current marker (and how is a request that carries no tag treated), where do the sign-in flows replace the marker and flag the session as active, and where is the marker read straight from browser storage on each lookup so that a change made in another tab is seen at once?",
+     "expected": [
+      {
+       "path": "packages/twenty-front/src/modules/apollo/services/apollo.factory.ts",
+       "startLine": 102,
+       "endLine": 104,
+       "sha256": "3942a9383810ba13e2b44281055c7df6cda79ded8788883aa270a805a8206888"
+      },
+      {
+       "path": "packages/twenty-front/src/modules/apollo/services/apollo.factory.ts",
+       "startLine": 200,
+       "endLine": 205,
+       "sha256": "3942a9383810ba13e2b44281055c7df6cda79ded8788883aa270a805a8206888"
+      },
+      {
+       "path": "packages/twenty-front/src/modules/auth/hooks/useMarkSessionActive.ts",
+       "startLine": 15,
+       "endLine": 17,
+       "sha256": "6181e987dfb9a5a76ed329bb1de9ccdd5145d2a8fc90dbcb55431b81c07a7e11"
+      },
+      {
+       "path": "packages/twenty-front/src/modules/auth/utils/sessionGenerationStore.ts",
+       "startLine": 14,
+       "endLine": 20,
+       "sha256": "d77324244deec0b1e902ece587801c2ec2eebde847912b1b1fe6e95781e12acf"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "twenty-workflow-run-throttle-queue",
+     "kind": "search",
+     "question": "Automatically triggered workflow runs are rate limited per workspace. Trace a run through that queue: where is a new run's initial status chosen (failed when the hard limit is exceeded, queued immediately for manual triggers, otherwise left waiting), where does the job that releases waiting runs size each batch by what is left of the soft limit, and where are runs that sat queued for too long without starting put back into the waiting state?",
+     "expected": [
+      {
+       "path": "packages/twenty-server/src/modules/workflow/workflow-runner/services/core-workflow-runner.service.ts",
+       "startLine": 105,
+       "endLine": 109,
+       "sha256": "827c49ff54a09d0786854b53e37374f5267e9625a6e39a803a1200432aa507dd"
+      },
+      {
+       "path": "packages/twenty-server/src/modules/workflow/workflow-runner/workflow-run-queue/workspace-services/workflow-run-enqueue.workspace-service.ts",
+       "startLine": 81,
+       "endLine": 85,
+       "sha256": "76102a991360e9321c79119c45c659c1fefb13a4198ed23391599a5ade422973"
+      },
+      {
+       "path": "packages/twenty-server/src/modules/workflow/workflow-runner/workflow-run-queue/workspace-services/workflow-handle-staled-runs.workspace-service.ts",
+       "startLine": 84,
+       "endLine": 90,
+       "sha256": "5887bf6a76bcac25655b6aedea6941df4b25745ee79756058aa133ee85b53dcb"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "twenty-spreadsheet-import-column-matching",
+     "kind": "search",
+     "question": "Trace column matching in the web app's spreadsheet import wizard: where is a fuzzy header-to-field suggestion applied automatically only when its score is good enough and it is not tied with the runner-up, where does manually choosing a field for a column take that field away from the column that had it before, and where does assigning a multi-select field put the column into an error state because its cell values cannot be read as a list of options?",
+     "expected": [
+      {
+       "path": "packages/twenty-front/src/modules/spreadsheet-import/utils/getMatchedColumnsWithFuse.ts",
+       "startLine": 43,
+       "endLine": 49,
+       "sha256": "def4a2740d5a2ad6b28bd9a3d58b989d9b8e5e55ab17bb8fdc339da38cfcb1d7"
+      },
+      {
+       "path": "packages/twenty-front/src/modules/spreadsheet-import/steps/components/MatchColumnsStep/MatchColumnsStep.tsx",
+       "startLine": 127,
+       "endLine": 131,
+       "sha256": "e3079e3dff1e9c45367abe562af35a565656f4f4dc2b6430f8cd9bf503df9878"
+      },
+      {
+       "path": "packages/twenty-front/src/modules/spreadsheet-import/utils/setColumn.ts",
+       "startLine": 63,
+       "endLine": 70,
+       "sha256": "99206e3e6cd766293a189d6955d4066c3995c6882c971b269a8355651f073e55"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    }
+   ]
+  },
+  {
+   "name": "documenso",
+   "commit": "e658cc581878f52c03b3e6a8f7ffd613aead4e69",
+   "repository": "https://github.com/documenso/documenso",
+   "tasks": [
+    {
+     "id": "documenso-pdf-page-count",
+     "kind": "search",
+     "question": "Where does the frontend read the PDF page count from the viewer DOM and return zero when the count is missing, non-integer, or below one?",
+     "part": "A",
+     "source": "benchmark-documenso/tasks.json",
+     "expected": [
+      {
+       "path": "packages/lib/constants/pdf-viewer.ts",
+       "startLine": 7,
+       "endLine": 17,
+       "sha256": "ec9612098d95b387429fbcb151ba586f72747d4f05542e6ee676fcd7902ae50d"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "documenso-next-recipient",
+     "kind": "search",
+     "question": "Where does the backend choose the recipient immediately after the current one in signing order, excluding CC recipients and clearing the returned signing token?",
+     "part": "A",
+     "source": "benchmark-documenso/tasks.json",
+     "expected": [
+      {
+       "path": "packages/lib/server-only/recipient/get-next-pending-recipient.ts",
+       "startLine": 6,
+       "endLine": 48,
+       "sha256": "55a7718b1cd22ccf74c1f29d431dfc4d2a94c65995f4af1339e97f3b960f6f0e"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "documenso-recipient-initials",
+     "kind": "search",
+     "question": "Where does shared code produce up to two uppercase initials for a recipient and fall back to the first email character when the name produces no initials?",
+     "part": "A",
+     "source": "benchmark-documenso/tasks.json",
+     "expected": [
+      {
+       "path": "packages/lib/utils/recipient-formatter.ts",
+       "startLine": 3,
+       "endLine": 12,
+       "sha256": "1b21818e3e90a0e41cbb2e91ee093c98ec8b0a93a78742cf9064055139c7e3ea"
+      }
+     ],
+     "match": "overlap"
+    },
+    {
+     "id": "documenso-document-search-delay",
+     "kind": "edit",
+     "question": "In the frontend document-list search input, reduce the debounce delay from 500 ms to 300 ms. Keep template search, URL updates, and pagination-reset behavior unchanged.",
+     "part": "A",
+     "source": "benchmark-documenso/tasks.json",
+     "path": "apps/remix/app/components/general/document/document-search.tsx",
+     "replacements": [
+      {
+       "old": "useDebouncedValue(searchTerm, 500)",
+       "new": "useDebouncedValue(searchTerm, 300)"
+      }
+     ],
+     "sha256": "d95ab513adbd5b8df4c8c7c7fa90d65e1771e0b4aa0c0dbf6f8b62d2d998ec40",
+     "allowedLines": [
+      22,
+      22
+     ],
+     "dependencies": [],
+     "check": "reference"
+    },
+    {
+     "id": "documenso-first-reminder-delay",
+     "kind": "edit",
+     "question": "Change the default envelope reminder settings so the first reminder is sent after 3 days instead of 5 days. Keep the default repeat interval, reminder limits, and explicitly configured schedules unchanged.",
+     "part": "A",
+     "source": "benchmark-documenso/tasks.json",
+     "path": "packages/lib/constants/envelope-reminder.ts",
+     "replacements": [
+      {
+       "old": "sendAfter: { unit: 'day', amount: 5 }",
+       "new": "sendAfter: { unit: 'day', amount: 3 }"
+      }
+     ],
+     "sha256": "7c38dd7ce66c8ae8b436962b03b5b827bbd84597fc301b2f6786114031deb722",
+     "allowedLines": [
+      27,
+      27
+     ],
+     "dependencies": [],
+     "check": "reference"
+    },
+    {
+     "id": "documenso-webhook-delivery",
+     "kind": "search",
+     "question": "Trace what happens when a queued outgoing webhook delivery actually runs. Where is the destination hostname's DNS result checked so that a URL resolving to an internal or loopback address is refused, where is the HTTP POST made (redirects not followed, a fixed timeout, the shared secret sent as a header), where is each attempt saved as a success-or-failed call record, and where does a failed attempt make the background job itself fail?",
+     "expected": [
+      {
+       "path": "packages/lib/server-only/webhooks/assert-webhook-url.ts",
+       "startLine": 123,
+       "endLine": 129,
+       "sha256": "1c517c0ee2be6d042a91bbddfe2a74a07a3373c55be9c4ad8e723b49678dfd48"
+      },
+      {
+       "path": "packages/lib/server-only/webhooks/execute-webhook-call.ts",
+       "startLine": 33,
+       "endLine": 40,
+       "sha256": "d15e29a84dbaadb6193f907daa0d5b0265a53b75fcaf0cc3b85c934462f417ba"
+      },
+      {
+       "path": "packages/lib/jobs/definitions/internal/execute-webhook.handler.ts",
+       "startLine": 29,
+       "endLine": 33,
+       "sha256": "0b91390a712be463ca933f2ad6f2d443b3c15f7b309d3a826e19248f737ef394"
+      },
+      {
+       "path": "packages/lib/jobs/definitions/internal/execute-webhook.handler.ts",
+       "startLine": 43,
+       "endLine": 45,
+       "sha256": "0b91390a712be463ca933f2ad6f2d443b3c15f7b309d3a826e19248f737ef394"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "documenso-csp-nonce-flow",
+     "kind": "search",
+     "question": "Trace how the per-request Content-Security-Policy nonce travels from the HTTP server layer into the server-rendered page. Where is the nonce generated and stashed on the request, where does a route-level middleware copy it into the router's context, where does the server render entry point pass it to the router component and React's streaming renderer, and where does the policy decide between allowing any framing origin (embed and directly-framed signing and auth pages) and same-origin only?",
+     "expected": [
+      {
+       "path": "apps/remix/server/security-headers.ts",
+       "startLine": 153,
+       "endLine": 155,
+       "sha256": "36f61bf26cefa9a4f4203e04bd2b718fa2d46874dbd89b56f5b8ef66f55d1475"
+      },
+      {
+       "path": "apps/remix/app/middleware/nonce.ts",
+       "startLine": 6,
+       "endLine": 8,
+       "sha256": "fcf891297a7fbb72a8849eb0ca200ff13aca41676d43b2342fbaf69a36e90862"
+      },
+      {
+       "path": "apps/remix/app/entry.server.tsx",
+       "startLine": 48,
+       "endLine": 53,
+       "sha256": "7ec5c8cce4a8456c6e357cdbb27d285ff1a5e4c9ad162ba6c734ef51f88a4a72"
+      },
+      {
+       "path": "apps/remix/server/security-headers.ts",
+       "startLine": 109,
+       "endLine": 113,
+       "sha256": "36f61bf26cefa9a4f4203e04bd2b718fa2d46874dbd89b56f5b8ef66f55d1475"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "documenso-password-signin-session",
+     "kind": "search",
+     "question": "Trace an email-and-password sign-in on the auth server from the request to the session. Where is the CSRF token from the request body compared with the one in the cookie, where does the shared two-factor helper decide between checking an authenticator code and checking a backup code, where is the single final step (used by every sign-in method) that refuses a disabled account and then issues a new session token, and where is the session record keyed by a hash of that token rather than the raw token when it is first stored?",
+     "expected": [
+      {
+       "path": "packages/auth/server/routes/email-password.ts",
+       "startLine": 93,
+       "endLine": 97,
+       "sha256": "c2668fbc352380bb5314705c47f2c91b5395cd520896450b5027e05f21f46186"
+      },
+      {
+       "path": "packages/lib/server-only/2fa/validate-2fa.ts",
+       "startLine": 26,
+       "endLine": 32,
+       "sha256": "8942611fa5c431e0b49c77d2a2d256fa209ac77eaae3b9e411f03484e8d8d634"
+      },
+      {
+       "path": "packages/auth/server/lib/utils/authorizer.ts",
+       "startLine": 21,
+       "endLine": 27,
+       "sha256": "40e23eab0c5dec39c822f2b8af952e5e00b43a18b0bcb963f9303af896f3e5df"
+      },
+      {
+       "path": "packages/auth/server/lib/session/session.ts",
+       "startLine": 39,
+       "endLine": 43,
+       "sha256": "de0640ad1530c5cbafea59cc80e89bcdcf01258b2c2bc9efb5b1be5db88a2951"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "documenso-plan-limits-refresh",
+     "kind": "search",
+     "question": "Trace how a team's plan limits (documents and direct-link templates left) are worked out on the server and kept current in the browser. Where does the server restrict the document count to the current calendar month and leave out documents that came in through direct links, where is that usage subtracted from the quota without going below zero, where does the client-side fetch of the limits endpoint fall back to free-plan values if the request or response parsing fails, and where does the React provider re-fetch the limits when the window regains focus?",
+     "expected": [
+      {
+       "path": "packages/ee/server-only/limits/server.ts",
+       "startLine": 99,
+       "endLine": 104,
+       "sha256": "2262bb992dd1dc96bde363055c580b3a257cc207c4a23f3a73b24a650a59f03e"
+      },
+      {
+       "path": "packages/ee/server-only/limits/server.ts",
+       "startLine": 120,
+       "endLine": 121,
+       "sha256": "2262bb992dd1dc96bde363055c580b3a257cc207c4a23f3a73b24a650a59f03e"
+      },
+      {
+       "path": "packages/ee/server-only/limits/client.ts",
+       "startLine": 31,
+       "endLine": 37,
+       "sha256": "e84858ea2a02d3272b827f20347b07b36127fa9173643de1753fdd06d75a2b82"
+      },
+      {
+       "path": "packages/ee/server-only/limits/provider/client.tsx",
+       "startLine": 72,
+       "endLine": 76,
+       "sha256": "112024ed4710a96cac9ec3da23e0f131132744813eb0fa143cb5b647f69d977c"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "documenso-embed-presign-token",
+     "kind": "search",
+     "question": "Trace the presign token used for embedded authoring from creation to verification. Where does the API route refuse to issue one when the organisation's plan does not include embedded authoring, where is a requested lifetime below the production minimum replaced with the one-hour default, and on the verifying side where is a token rejected because its scope differs from the scope being asked for, and where is its signature finally checked using the stored API token as the secret?",
+     "expected": [
+      {
+       "path": "packages/trpc/server/embedding-router/create-embedding-presign-token.ts",
+       "startLine": 47,
+       "endLine": 51,
+       "sha256": "dc515cb9213c4fe640793b97e9e5970b2c152257cdc022e08a1509a984afdb7a"
+      },
+      {
+       "path": "packages/lib/server-only/embedding-presign/create-embedding-presign-token.ts",
+       "startLine": 31,
+       "endLine": 35,
+       "sha256": "9c3b1eedbffb02dd4d556a835c8785cf47aaceba2009865d2eb2e395654fb881"
+      },
+      {
+       "path": "packages/lib/server-only/embedding-presign/verify-embedding-presign-token.ts",
+       "startLine": 91,
+       "endLine": 95,
+       "sha256": "1070b56f42cd6252a327502af3751b0e7b52cb200135f7ab5a93cdab83d665c4"
+      },
+      {
+       "path": "packages/lib/server-only/embedding-presign/verify-embedding-presign-token.ts",
+       "startLine": 98,
+       "endLine": 101,
+       "sha256": "1070b56f42cd6252a327502af3751b0e7b52cb200135f7ab5a93cdab83d665c4"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    }
+   ]
+  },
+  {
+   "name": "subtensor",
+   "commit": "835a2c90294705b5963043f5ef31460304df2475",
+   "repository": "git@github.com:opentensor/subtensor.git",
+   "tasks": [
+    {
+     "id": "subtensor-aura-to-babe-switch",
+     "kind": "search",
+     "question": "The node can start on Aura and move itself over to Babe once the chain's runtime has been upgraded. Trace that hand-off: where does the running Aura service keep checking whether the runtime now has Babe authorities and raise a flag when it does, where is that flag read once the Aura service has stopped so that a Babe service is started instead of returning the error, and where does a node that tries Babe first fall back to the Aura service because the runtime has no Babe API yet?",
+     "expected": [
+      {
+       "path": "node/src/consensus/aura_consensus.rs",
+       "startLine": 194,
+       "endLine": 200,
+       "sha256": "56616427af212b7a696004042341d03d31b2012f19557f193b38344a0f625317"
+      },
+      {
+       "path": "node/src/command.rs",
+       "startLine": 300,
+       "endLine": 304,
+       "sha256": "cffe5c1b27002bc2334cddbb9736246192737150eb24be25955b47df1eeae59e"
+      },
+      {
+       "path": "node/src/command.rs",
+       "startLine": 259,
+       "endLine": 265,
+       "sha256": "cffe5c1b27002bc2334cddbb9736246192737150eb24be25955b47df1eeae59e"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "subtensor-timelocked-weights-reveal",
+     "kind": "search",
+     "question": "Trace a drand-timelocked weights commit from submission to its automatic reveal. Where is the epoch that a new commit is filed under chosen, including the bump to the next epoch when the commit lands in a block that itself runs the epoch? Where is such a commit turned away at transaction validation because its reveal round is already older than the newest drand round stored on chain? Where does the automatic reveal look up the drand pulse for a queued commit's round? And on the drand side, where does the call that writes pulses on chain require each verified pulse to have a newer round than the last stored one before saving it?",
+     "expected": [
+      {
+       "path": "pallets/subtensor/src/subnets/weights.rs",
+       "startLine": 342,
+       "endLine": 345,
+       "sha256": "7822699b7022c442b829f0e613d78c3eac322228e14e22f2f180138d1801bbe9"
+      },
+      {
+       "path": "pallets/subtensor/src/transaction_extension.rs",
+       "startLine": 233,
+       "endLine": 235,
+       "sha256": "75178df23721ec776ea12cca5ae4201c36ebb7383ab1edcb301f30c0a52f0b9a"
+      },
+      {
+       "path": "pallets/subtensor/src/coinbase/reveal_commits.rs",
+       "startLine": 73,
+       "endLine": 75,
+       "sha256": "5b33e80aef6615a9f5514591b25bfd6cc90e77411c90e10763b78c635147cbff"
+      },
+      {
+       "path": "pallets/drand/src/lib.rs",
+       "startLine": 358,
+       "endLine": 364,
+       "sha256": "20438ef0d4dd7176e5454d0ee11337c9a44b3b1a032f7c9ea4cd91b2d9269e81"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "subtensor-limit-unstake-through-pool",
+     "kind": "search",
+     "question": "Trace how an unstake with a price limit is sized and then executed against the subnet's liquidity pool. Where does the limit-unstake work out the most alpha it may sell by running a throwaway sell of an unbounded amount at the limit price? Where is the limit, given in RAO per alpha, converted into the square-root price the pool works with? Where does a single swap step decide that the limit price, rather than the full requested amount or the next tick boundary, is where it stops? And after the real swap, where is any alpha the swap did not take handed back to the staker?",
+     "expected": [
+      {
+       "path": "pallets/subtensor/src/staking/remove_stake.rs",
+       "startLine": 408,
+       "endLine": 415,
+       "sha256": "8672fa77464120a9a96c9210b4ba500a8d2fa64b56ccbf3961bbd1d6a45ca0aa"
+      },
+      {
+       "path": "pallets/swap/src/pallet/impls.rs",
+       "startLine": 1419,
+       "endLine": 1422,
+       "sha256": "560358da137cff25b09e7ef9caf41395fb2902161d03874a2a39cbe22003de85"
+      },
+      {
+       "path": "pallets/swap/src/pallet/impls.rs",
+       "startLine": 151,
+       "endLine": 157,
+       "sha256": "560358da137cff25b09e7ef9caf41395fb2902161d03874a2a39cbe22003de85"
+      },
+      {
+       "path": "pallets/subtensor/src/staking/stake_utils.rs",
+       "startLine": 727,
+       "endLine": 734,
+       "sha256": "a99f75ff09445d9a81a024ce5ffe355a5d4c1784bf550f13afe7fd97577cbdf4"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "subtensor-commitment-bonds-reset",
+     "kind": "search",
+     "question": "A neuron can ask for the bonds held toward it to be wiped by publishing a commitment that carries a reset-bonds flag. Trace that: where does setting a commitment detect the flag among its fields and call out to the hook, where does the runtime turn that hook into a bonds reset for every mechanism of the subnet, where is the reset quietly skipped when the subnet has not enabled bond resets, and where are the entries pointing at that neuron's UID stripped out of every stored bonds row?",
+     "expected": [
+      {
+       "path": "pallets/commitments/src/lib.rs",
+       "startLine": 256,
+       "endLine": 262,
+       "sha256": "80de4f4db6ac939e07439ea37966d2c7645ff3d700b94ed82f189ea79359f83d"
+      },
+      {
+       "path": "runtime/src/lib.rs",
+       "startLine": 1070,
+       "endLine": 1074,
+       "sha256": "5f8fdf6c3a85ac0e3d6f99a31a6e6069077f14899fdc71c62abf190620bc4f11"
+      },
+      {
+       "path": "pallets/subtensor/src/epoch/run_epoch.rs",
+       "startLine": 1594,
+       "endLine": 1597,
+       "sha256": "d68e8301c5bd40733142e4de14d37fdf8eb93c4fcda29141a72254471c943194"
+      },
+      {
+       "path": "pallets/subtensor/src/epoch/run_epoch.rs",
+       "startLine": 1600,
+       "endLine": 1607,
+       "sha256": "d68e8301c5bd40733142e4de14d37fdf8eb93c4fcda29141a72254471c943194"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    },
+    {
+     "id": "subtensor-precompile-enable-switch",
+     "kind": "search",
+     "question": "Governance can switch individual chain-specific EVM precompiles on and off. Trace this for the staking precompile: where does the root-only admin call change the stored switch for a precompile, where are both versions of the staking precompile dispatched under the same switch, and where is the switch read to either run the precompile or fail the call with a 'disabled' error?",
+     "expected": [
+      {
+       "path": "pallets/admin-utils/src/lib.rs",
+       "startLine": 1547,
+       "endLine": 1549,
+       "sha256": "b97bc4de3d7cde7cc5355c2757fe9084294e1d6ecf30e2763edc02132d7c1a6f"
+      },
+      {
+       "path": "precompiles/src/lib.rs",
+       "startLine": 192,
+       "endLine": 197,
+       "sha256": "6c387c22193ca341a4cb2fb5675af36669471b575cb3074b72990893eaacb2c5"
+      },
+      {
+       "path": "precompiles/src/extensions.rs",
+       "startLine": 139,
+       "endLine": 146,
+       "sha256": "94c20668461f42c134e35eba7b1b3b9a0bd3595a389155a5168b2705d7562d84"
+      }
+     ],
+     "part": "B",
+     "source": "second task set"
+    }
+   ]
+  }
+ ]
+}

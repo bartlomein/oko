@@ -87,9 +87,11 @@ function partId() {
   return "prt_" + time.toString(16).padStart(12, "0") + random;
 }
 
-async function answer(prompt, sessionID) {
+async function answer(prompt, sessionID, onReady) {
   const oko = start();
-  if (!(await oko.ready)) return undefined;
+  const initialized = await oko.ready;
+  if (!initialized) return undefined;
+  onReady(initialized);
   const reply = await oko.request("tools/call", {
     name: "search",
     arguments: { question: prompt, prefetch: `opencode:${sessionID}` },
@@ -109,13 +111,30 @@ export const OkoPrefetch = async () => ({
         .trim();
       if (!prompt) return;
       let timer;
-      const context = await Promise.race([
-        answer(prompt, input.sessionID),
+      let finished = false;
+      const began = performance.now();
+      let expire;
+      const onReady = (reply) => {
+        const policy = reply?.result?.capabilities?.experimental?.["oko/lupa-prefetch"];
+        if (finished || policy?.version !== 1 || !Number.isInteger(policy.clientWaitMs)
+            || policy.clientWaitMs <= PATIENCE_MS || policy.clientWaitMs > 15000) return;
+        clearTimeout(timer);
+        // Total budget includes initialization; never start another full wait.
+        timer = setTimeout(expire, Math.max(0, policy.clientWaitMs - (performance.now() - began)));
+      };
+      let context;
+      try {
+        context = await Promise.race([
+        answer(prompt, input.sessionID, onReady),
         new Promise((resolve) => {
-          timer = setTimeout(resolve, PATIENCE_MS);
+          expire = () => { finished = true; resolve(); };
+          timer = setTimeout(expire, PATIENCE_MS);
         }),
-      ]);
-      clearTimeout(timer);
+        ]);
+      } finally {
+        finished = true;
+        clearTimeout(timer);
+      }
       if (!context) return;
       output.parts.push({
         id: partId(),

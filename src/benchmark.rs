@@ -20,7 +20,7 @@ struct Options {
     repo: Option<PathBuf>,
     repeats: usize,
     baseline: Option<PathBuf>,
-    no_jev: bool,
+    offline: bool,
 }
 fn options(args: &[String], cwd: &Path) -> Result<Options> {
     let items = args.first().is_some_and(|s| s == "benchmark-items");
@@ -29,13 +29,13 @@ fn options(args: &[String], cwd: &Path) -> Result<Options> {
         repo: None,
         repeats: 1,
         baseline: None,
-        no_jev: false,
+        offline: false,
     };
     let mut repeats_seen = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--no-jev" => parsed.no_jev = true,
+            "--no-jev" => parsed.offline = true,
             flag @ ("--repo" | "--repeats" | "--baseline") => {
                 index += 1;
                 let value = args
@@ -308,8 +308,17 @@ fn execute(args: &[String], cwd: &Path, key: Option<&str>) -> Result<Value> {
     }
     serde_json::from_slice(&bytes).context("CLI failed or returned invalid output")
 }
+/// Whether a CLI result was ranked the way `mode` asked. A "jev" run means
+/// "ranked by the selected reranker": `oko ask` still labels that "jev", and
+/// `oko rank` names the backend (`lupa`, `rerank-api`) when it isn't Jev.
+fn ranked_as(output: &Value, mode: &str) -> bool {
+    output["ranking"] == mode
+        || mode == "jev"
+            && oko::ranking::Backend::from_env()
+                .is_ok_and(|backend| output["ranking"] == backend.name())
+}
 fn parse_code_output(output: &Value, mode: &str) -> Result<Vec<Location>> {
-    if output["ranking"] != mode || !output["results"].is_array() {
+    if !ranked_as(output, mode) || !output["results"].is_array() {
         bail!("Invalid CLI output");
     }
     let results: Vec<Location> = serde_json::from_value(output["results"].clone())?;
@@ -322,7 +331,7 @@ fn parse_code_output(output: &Value, mode: &str) -> Result<Vec<Location>> {
     Ok(results)
 }
 fn parse_item_output(output: &Value, mode: &str) -> Result<(Vec<String>, usize)> {
-    if output["ranking"] != mode {
+    if !ranked_as(output, mode) {
         bail!("Invalid CLI output");
     }
     let results = output["results"].as_array().context("Invalid CLI output")?;
@@ -404,7 +413,7 @@ pub(crate) fn run(args: &[String], cwd: &Path) -> Result<()> {
         (Some(path), Some(before)) => Some(baseline(path, before, &fixture)?),
         _ => None,
     };
-    let key = if options.no_jev {
+    let key = if options.offline {
         None
     } else {
         Some(super::api_key(cwd)?.context("Run `oko auth login` or add TYPESAFE_API_KEY to the environment or current directory .env before benchmarking.")?)
@@ -424,7 +433,7 @@ pub(crate) fn run(args: &[String], cwd: &Path) -> Result<()> {
         "Testing {} questions, {} repeat(s); at most {} Jev requests.",
         fixture.cases.len(),
         options.repeats,
-        if options.no_jev {
+        if options.offline {
             0
         } else {
             fixture.cases.len() * options.repeats
@@ -434,7 +443,7 @@ pub(crate) fn run(args: &[String], cwd: &Path) -> Result<()> {
     let mut runs = vec![];
     for repeat in 0..options.repeats {
         for (index, case) in fixture.cases.iter().enumerate() {
-            let modes = if options.no_jev {
+            let modes = if options.offline {
                 vec![local_mode]
             } else if (index + repeat) % 2 == 0 {
                 vec![local_mode, "jev"]
@@ -503,7 +512,7 @@ pub(crate) fn run(args: &[String], cwd: &Path) -> Result<()> {
     let unchanged = before
         .as_ref()
         .is_none_or(|before| snapshot(&repo, &fixture.cases).is_ok_and(|after| after == *before));
-    let modes = if options.no_jev {
+    let modes = if options.offline {
         vec![local_mode]
     } else {
         vec![local_mode, "jev"]
@@ -701,7 +710,7 @@ mod tests {
         assert!(
             parse(&["benchmark", "--repo", "x", "--repeats", "2", "--no-jev"])
                 .unwrap()
-                .no_jev
+                .offline
         );
     }
     #[test]

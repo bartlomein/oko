@@ -1,8 +1,10 @@
 pub mod connected;
 pub mod context;
+pub mod diagnostics;
 pub mod floor;
 pub mod investigate;
 pub mod jev_log;
+pub mod lupa;
 pub mod navigation;
 pub mod prefetch;
 pub mod preview;
@@ -15,6 +17,6 @@ pub mod stemmer;
 pub mod usages;
 
 pub use ranking::{
-    ItemRanking, JevCallStats, JevUsage, RankItem, RankOptions, RankedItem, RankingIntent,
+    ItemRanking, RankCallStats, RankItem, RankOptions, RankedItem, RankingIntent, TokenUsage,
     parse_items, rank_items,
 };

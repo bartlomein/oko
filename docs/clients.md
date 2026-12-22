@@ -2,7 +2,8 @@
 
 [← Back to Oko](../README.md)
 
-[Install Oko](../README.md#quick-start) first and run `oko auth login`.
+[Install Oko](../README.md#quick-start) first. Lupa, the default ranking model,
+needs no key ([lupa](lupa.md)); run `oko auth login` only if Jev is your ranker.
 Use absolute paths for both the executable and project so the connection also
 works when a GUI app has a different PATH. Examples below use placeholders;
 replace them with your actual paths. `command -v oko` shows your installed binary.
@@ -75,7 +76,8 @@ Ask your agent:
 > Use Oko to find where authentication is handled in this project.
 
 Check that it calls Oko’s `search` tool. A connected status confirms tool discovery;
-it does not validate your TypeSafe key or guarantee the agent will choose Oko.
+it does not check that Lupa is installed, validate a TypeSafe key, or guarantee
+the agent will choose Oko.
 
 Setup adds Oko’s guidance to your project’s agent instructions. After a manual
 connection, add the contents of [`src/guidance.md`](../src/guidance.md) yourself
@@ -83,9 +85,10 @@ connection, add the contents of [`src/guidance.md`](../src/guidance.md) yourself
 are exact file contents, and when to stop searching, with good and bad examples;
 project instructions are where agents look for this, not tool descriptions.
 
-For local-only operation, append `--no-jev` to the server arguments. This needs no
-TypeSafe key and disables deep mode. For server environments without a credential
-store, put the key in the configured project root’s ignored `.env` or provide it
+To search with no ranking model, in keyword order and with no network request,
+append `--no-jev` to the server arguments. This also disables deep mode, which
+needs Jev. When Jev is the ranker on a server without a credential store, put
+the TypeSafe key in the configured project root’s ignored `.env` or provide it
 in the process environment; do not embed it in shared MCP configuration.
 
 ## Pi 1.0+ by hand

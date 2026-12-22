@@ -109,6 +109,42 @@ pub fn recovery_previews_with_context(
     contextual_previews(question, chunks, corpus, intent, 3_000, Shape::judged())
 }
 
+/// Candidates for a reranker that reads whole chunks (`ranking::Backend::Api`):
+/// each one's path, then every line of it, with no byte budget. IDs and order
+/// match the preview builders', so callers use either the same way.
+pub fn whole_chunks(chunks: &[Chunk]) -> Result<Vec<RankItem>> {
+    chunks
+        .iter()
+        .take(ranking::MAX_ITEMS)
+        .enumerate()
+        .map(|(index, chunk)| {
+            validate_chunk(chunk)?;
+            Ok(RankItem {
+                id: index.to_string(),
+                text: format!("{}\n{}", chunk.path, chunk.text),
+                source: Some(format!(
+                    "{}:{}-{}",
+                    chunk.path, chunk.start_line, chunk.end_line
+                )),
+            })
+        })
+        .collect()
+}
+
+/// What a backend reads for each candidate: whole chunks, or previews built by
+/// `previews` (one of the builders above) within Jev's byte budget.
+pub fn items_for(
+    backend: &ranking::Backend,
+    chunks: &[Chunk],
+    previews: impl FnOnce() -> Result<Vec<RankItem>>,
+) -> Result<Vec<RankItem>> {
+    if backend.reads_whole_chunks() {
+        whole_chunks(chunks)
+    } else {
+        previews()
+    }
+}
+
 fn contextual_previews(
     question: &str,
     chunks: &[Chunk],

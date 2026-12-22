@@ -7,7 +7,7 @@ default-run = "oko"
 license = "MIT"
 repository = "https://github.com/bartlomein/oko"
 readme = "README.md"
-include = ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "benchmarks/*.json", "examples/*.json"]
+include = ["src/**/*.rs", "src/**/*.md", "src/**/*.js", "src/lupa_server/*", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "benchmarks/*.json", "examples/*.json"]
 
 [dependencies]
 anyhow = "1"

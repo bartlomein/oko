@@ -405,7 +405,7 @@ fn refresh_projects(install: &Path, setup_copy: &Path, latest: Version) -> Resul
         }
         return Ok(());
     }
-    if cfg!(target_os = "macos") && present.iter().any(|project| !project.no_jev) {
+    if cfg!(target_os = "macos") && present.iter().any(|project| !project.offline) {
         println!(
             "macOS may ask once to let the new Oko read your TypeSafe key: choose Always Allow."
         );

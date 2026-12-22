@@ -34,9 +34,31 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
+    let _trace = oko::diagnostics::span("hook", || json!({"event": event}));
     let mut input = String::new();
-    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
-    let mut answer = respond(event, &input, &state_directory()).unwrap_or(None);
+    let input_read = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+    oko::diagnostics::event("hook.input", || {
+        let parsed = serde_json::from_str::<Value>(&input).ok();
+        json!({
+            "bytes": input.len(),
+            "sha256": oko::diagnostics::digest(input.as_bytes()),
+            "readSucceeded": input_read.is_ok(),
+            "atReadLimit": input.len() == 1 << 20,
+            "validJson": parsed.is_some(),
+            "session": parsed.as_ref().and_then(|v| v["session_id"].as_str()),
+            "agent": parsed.as_ref().and_then(|v| v["agent_id"].as_str()),
+            "tool": parsed.as_ref().and_then(|v| v["tool_name"].as_str()),
+        })
+    });
+    let response = respond(event, &input, &state_directory());
+    oko::diagnostics::event("hook.decision", || {
+        json!({
+            "success": response.is_ok(),
+            "hasOutput": response.as_ref().is_ok_and(Option::is_some),
+            "errorClass": response.as_ref().err().map(|_| "invalid_input"),
+        })
+    });
+    let mut answer = response.unwrap_or(None);
     // Shown to the user, not the agent: a newer Oko, from the daily check.
     if event == "session-start"
         && let Some(notice) = crate::update::notice()
@@ -45,7 +67,18 @@ pub fn run(args: &[String]) -> Result<()> {
         value["systemMessage"] = json!(notice);
         answer = Some(value);
     }
-    println!("{}", answer.unwrap_or_else(|| json!({})));
+    let output = answer.unwrap_or_else(|| json!({})).to_string();
+    println!("{output}");
+    oko::diagnostics::event("hook.output", || {
+        let written = format!("{output}\n");
+        json!({
+            "stdout": written,
+            "bytes": written.len(),
+            "sha256": oko::diagnostics::digest(written.as_bytes()),
+            "delivery": "stdout_write_returned",
+            "clientConsumptionKnown": false,
+        })
+    });
     Ok(())
 }
 
@@ -56,6 +89,7 @@ fn respond(event: &str, input: &str, state: &Path) -> Result<Option<Value>> {
         "pre-tool-use" => {
             let input: Value = serde_json::from_str(input).context("hook input is not JSON")?;
             if let Some(updated) = delegated_prompt(&input) {
+                oko::diagnostics::event("hook.branch", || json!({"branch": "delegation"}));
                 return Ok(Some(json!({"hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "updatedInput": updated,
@@ -63,7 +97,10 @@ fn respond(event: &str, input: &str, state: &Path) -> Result<Option<Value>> {
             }
             reminder(&input, state)
         }
-        _ => None,
+        _ => {
+            oko::diagnostics::event("hook.branch", || json!({"branch": "unsupported_event"}));
+            None
+        }
     };
     let name = match event {
         "session-start" => "SessionStart",
@@ -96,9 +133,21 @@ fn reminder(input: &Value, state: &Path) -> Option<String> {
         .is_some_and(|name| name.starts_with("mcp__oko__"))
     {
         let _ = fs::remove_file(&counter);
+        oko::diagnostics::event("hook.reminder", || {
+            json!({
+                "decision": "reset_after_oko", "session": session, "agent": agent,
+            })
+        });
         return None;
     }
-    let query = search_query(input)?;
+    let Some(query) = search_query(input) else {
+        oko::diagnostics::event("hook.reminder", || {
+            json!({
+                "decision": "not_code_search", "session": session, "agent": agent,
+            })
+        });
+        return None;
+    };
     let searches = fs::read_to_string(&counter)
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())
@@ -109,6 +158,13 @@ fn reminder(input: &Value, state: &Path) -> Option<String> {
         remove_stale_counts(state);
     }
     let _ = fs::write(&counter, searches.to_string());
+    oko::diagnostics::event("hook.reminder", || {
+        json!({
+            "decision": if searches % REMIND_EVERY == 1 { "emit" } else { "interval" },
+            "session": session, "agent": agent, "query": query,
+            "searches": searches, "remindEvery": REMIND_EVERY,
+        })
+    });
     (searches % REMIND_EVERY == 1).then(|| {
         format!(
             "mcp__oko__search is loaded in this session. For \"{query}\" it returns the ranked code with line numbers, including where a name is defined and what uses it, from one plain-language question."

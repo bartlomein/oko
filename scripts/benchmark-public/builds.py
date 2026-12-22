@@ -75,17 +75,18 @@ def prepare_working_build(project, state):
     with tarfile.open(archive, 'w') as tar:
         for path in paths:
             tar.add(path, arcname=str(path.relative_to(project)), recursive=False)
-    # Reuse the checkout's release build cache; source hashes before and after
-    # reject a concurrent edit instead of claiming it belongs to this snapshot.
+    # Its own target folder, so target/release/oko (pinned by other harnesses) is never overwritten; source
+    # hashes before and after reject a concurrent edit instead of claiming it belongs to this snapshot.
+    target = state / 'target-working'
     print('Building frozen working source: ' + source_hash[:12], flush=True)
     with (dest / 'build.log').open('w') as log:
         subprocess.run(['cargo', 'build', '--release', '--locked', '--offline', '--bin', 'oko'],
-                       cwd=project, stdout=log, stderr=log, check=True)
+                       cwd=project, stdout=log, stderr=log, check=True, env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
     if fingerprint() != source_hash:
         raise RuntimeError('Source changed during build; prepare again')
     binary = dest / 'oko'
-    shutil.copy2(project / 'target/release/oko', binary)
-    deps = list((project / 'target/release/deps').glob('libmemchr-*.rlib'))
+    shutil.copy2(target / 'release/oko', binary)
+    deps = list((target / 'release/deps').glob('libmemchr-*.rlib'))
     if not deps:
         raise RuntimeError('Built memchr dependency missing')
     shutil.copy2(max(deps, key=lambda p: p.stat().st_mtime), state / 'libmemchr.rlib')
