@@ -25,7 +25,12 @@ Oko binary or on PATH. It does not download dependencies yet. Setup lists the
 project, its tools and options in `projects.json` in that folder, so
 [`oko upgrade`](installation.md#upgrade) can refresh every project at once.
 
-For Jev, setup reuses the project's `.env` key or your saved OS credential. If a
+With Lupa, the default ranker, setup asks for no key. The first time, it offers
+to download Lupa (once per computer; see [lupa](lupa.md)). Until Lupa is
+installed, searches still work and come back in keyword order.
+
+Setup asks for a TypeSafe key only when Jev is the ranker (`oko ranker jev`).
+Then it reuses the project's `.env` key or your saved OS credential. If a
 key is provided through the invoking shell, it saves that key in the OS credential
 store so GUI clients can access it. Otherwise it prompts for a key with hidden
 input. An explicitly empty key override must be removed first. Setup does not
@@ -63,7 +68,7 @@ GUI has a different PATH than your terminal.
 
 Setup launches the installed server and verifies MCP initialization and discovery
 of the search tool. **This verifies the connection, not the agent's actual selection
-of Oko or Jev accuracy.** Start a new session (in Codex, trust the project if
+of Oko or ranking accuracy.** Start a new session (in Codex, trust the project if
 prompted). Check `/mcp` or `opencode mcp list`, then ask a code-location question.
 
 Setup is **per project**. Run it again for another project. Codex desktop and CLI
@@ -87,13 +92,13 @@ for a code question the agent starts with Oko's answer already in its context an
 skips the turn it would spend calling Oko. The server decides per prompt, and most
 prompts get nothing: replies, commands and chores ("yes", "commit this and push")
 are skipped from their text alone; a prompt that names no definition or file the
-index knows, and does not read as a code question, is skipped without a Jev call;
-and an answer is added only when Jev rates an excerpt relevant or the prompt names
-a definition. The question searched is the prompt's first paragraph, with names
+index knows, and does not read as a code question, is skipped without a ranking
+call; and an answer is added only when the ranking model rates an excerpt relevant
+or the prompt names a definition. The question searched is the prompt's first paragraph, with names
 mentioned later in the prompt. A prompt that plainly asks for several things (a
 list, several questions, "where A, where B, and where C") is also judged part by
-part, in parallel, so each part's code can reach the answer; this adds one Jev
-request per part. The added block is at most 8,000 characters, says
+part, in parallel, so each part's code can reach the answer; this adds one
+ranking request per part. The added block is at most 8,000 characters, says
 it is Oko's answer to the prompt, and is remembered like any answer, so a later
 search stubs code it already showed. Claude Code and Codex call the running
 server from a hook in their settings; in Claude Code it reaches the main agent,
@@ -143,7 +148,8 @@ of the user's own named `oko.mdc` is never overwritten. A newly created
 `.cursor/mcp.json` or `.cursor/hooks.json` is gitignored; the rule and
 `.cursor/cli.json` name no machine paths and are left shareable.
 
-For local-only setup use `oko setup --no-jev`. Use `--no-instructions` to leave
+For setup with no ranking model (keyword order, no network request) use
+`oko setup --no-jev`. Use `--no-instructions` to leave
 agent instruction files untouched, and `--install-dir DIRECTORY` to choose the
 stable binary location. These options also support isolated setup tests.
 
@@ -152,7 +158,7 @@ stable binary location. These options also support isolated setup tests.
 The same Rust binary can expose one `search` tool to MCP clients over stdio:
 
 ```sh
-oko auth login
+oko auth login   # only when Jev is the ranker
 oko mcp --root /absolute/path/to/project
 ```
 
@@ -173,8 +179,13 @@ The server exposes `search` with these inputs:
 - `directory`: optional subdirectory inside the configured root.
 - `intent`: `implementation` (default), `explanation`, `general`, or `callers`
   (every use of the named definition, as a listing).
-- `deep`: optional, defaults to `false`.
+- `deep`: optional, defaults to `false`; requires Jev as the ranker.
 - `max_steps`: deep mode only, 1–5, defaults to 5.
+
+Where this page says Jev, it describes ranking when Jev is the ranker
+(`oko ranker jev`). Lupa, the default, does the same job on your computer
+([lupa](lupa.md)); request budgets, timeouts, costs and the out-of-credit
+message below are Jev's.
 
 Results include an automatic context packet: up to three ranked matches with
 source excerpts and up to two supporting definitions or callers. Paths are relative
@@ -363,8 +374,8 @@ extent cannot be established, Oko returns bounded source context marked
 The cached TypeScript parser establishes function boundaries for union and
 structural return annotations; uncertain lexical-only boundaries use the fallback.
 
-Normal searches rank compact, line-labelled previews instead of full chunks.
-Preview size adapts to the 48,000-byte Jev request budget; when not every
+With Jev, normal searches rank compact, line-labelled previews instead of full
+chunks. Preview size adapts to the 48,000-byte Jev request budget; when not every
 candidate fits in full, the shortlist's first 15 get fuller previews. Winner IDs
 map back to original source, so preview markers are never mistaken for source.
 Previews prioritize declaration names, attached source annotations or comments,
@@ -445,6 +456,10 @@ independent relevance judgment for each candidate, and judges connected files
 and further keyword matches in two requests beside it. Only the shortlist's
 request decides what is shown or whether the search falls back to keyword order. Deep mode is
 bounded to five local actions in MCP, unlike the CLI's optional unbounded mode.
+With Lupa, a search that finds it not installed or still starting returns the
+keyword-ranked shortlist with a first line saying so; when Lupa is not
+installed, that line gives the agent the command to pass on to the user
+(`oko lupa install`). The rest of this paragraph applies when Jev is the ranker.
 A normal MCP search waits four seconds for each Jev request (`OKO_JEV_TIMEOUT_MS`,
 500–10000). Jev usually answers in about half a second; when it is slow,
 unreachable, rate-limited, or returns a server error, the search returns the
@@ -468,17 +483,19 @@ workspace snapshot, so parallel searches do not repeat a scan. Cancellation
 stops before the next search phase or provider call; it does not interrupt a
 filesystem scan or an already-running synchronous HTTP request.
 
-Credentials are resolved on each call from the server environment, the configured
-root's `.env`, or the OS credential store. Model-selected subdirectories do not
-change the credential source. Discovery and startup do not require a key. For
-local-only testing, launch `oko mcp --root /path/to/project --no-jev`; this skips
-credential loading and rejects deep searches.
+Lupa needs no credentials. With Jev, credentials are resolved on each call from
+the server environment, the configured root's `.env`, or the OS credential store.
+Model-selected subdirectories do not change the credential source. Discovery and
+startup do not require a key. To test with no ranking model, launch
+`oko mcp --root /path/to/project --no-jev`; this skips credential loading and
+rejects deep searches.
 
 Searches rescan current files on each call and cannot select a directory outside
 the configured root. File discovery ignores user ripgrep configuration and skips
 files resolving outside the searched directory. This is an application boundary,
 not an operating-system sandbox. Existing ignored-file and file-size rules apply.
-Normal/deep searches send selected snippets to TypeSafe, as described in [privacy](privacy.md).
+With Lupa, ranking happens on your machine and nothing is sent. With Jev,
+normal and deep searches send selected snippets to TypeSafe. See [privacy](privacy.md).
 
 The server advertises when to use Oko, but connecting it does not force the agent
 to choose it over native search. Codex project setup is available above. Release

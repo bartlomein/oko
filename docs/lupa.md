@@ -92,6 +92,7 @@ of your own, Oko installs, starts and stops nothing.
 | `OKO_LUPA_DEVICE` | `cuda`, `mps` or `cpu`: where Lupa runs, instead of its own pick. |
 | `OKO_LUPA_AUTOSTART=0` | Oko never starts Lupa by itself; use `oko lupa start`. |
 | `OKO_LUPA_HOME` | The folder Lupa is installed in. Default: `oko/lupa` under your user data folder. |
+| `OKO_CONFIG_DIR` | The folder `oko ranker` saves its choice in. Default: `oko` under your user configuration folder. |
 
 ## What is in the folder
 
