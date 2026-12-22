@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published release tag to list, for example v0.9.1
+        description: Published release tag to list, for example v1.0.0
         required: true
 
 permissions:

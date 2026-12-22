@@ -96,7 +96,10 @@ def smoke(archive):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("TYPESAFE_", "OKO_", "RIPGREP_"))}
         env.update(PATH="", OKO_CACHE_DIR=str(work / "cache"), TYPESAFE_API_KEY="",
-                   TYPESAFE_BASE_URL="http://127.0.0.1:1")
+                   TYPESAFE_BASE_URL="http://127.0.0.1:1",
+                   # Never this machine's own Lupa or saved ranker choice: the test starts no model server.
+                   OKO_LUPA_HOME=str(work / "no-lupa-here"), OKO_CONFIG_DIR=str(work / "config"),
+                   OKO_LUPA_AUTOSTART="0")
         binary = extracted / "oko"
         assert run(binary, ["--version"], root, env).strip() == f"oko {build['version']}"
         direct = json.loads(run(binary, ["ask", "archive checksum", "--no-jev", "--json"], root, env))
@@ -139,6 +142,7 @@ def smoke(archive):
         thread.start()
         try:
             env.pop("TYPESAFE_API_KEY")
+            env["OKO_RERANKER"] = "jev"  # Lupa is the default; this part checks the Jev path
             env["TYPESAFE_BASE_URL"] = f"http://127.0.0.1:{server.server_port}"
             (root / ".env").write_text("TYPESAFE_API_KEY=release-smoke-fake-key\n")
             ranked = json.loads(run(binary, ["ask", "archive checksum", "--json"], root, env))

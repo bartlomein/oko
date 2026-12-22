@@ -62,6 +62,8 @@ def manifest(version):
                 'command': '${__dirname}/server/oko',
                 'args': ['mcp', '--root', '${user_config.project}'],
                 'env': {
+                    # The bundle cannot install Lupa (that needs a terminal), so it ranks with Jev.
+                    'OKO_RERANKER': 'jev',
                     'TYPESAFE_API_KEY': '${user_config.typesafe_api_key}',
                     'OKO_RIPGREP': '${__dirname}/server/rg',
                 },

@@ -17,7 +17,8 @@ the release archive: Oko with its bundled ripgrep, which stays private to Oko.
 ## Claude Desktop (MCP Bundle)
 
 Each release includes `oko-vX-macos.mcpb`, which Claude Desktop installs:
-open it, pick the project folder and enter your TypeSafe key. Oko is also listed
+open it, pick the project folder and enter your TypeSafe key (the bundle ranks
+with Jev, not Lupa, for now). Oko is also listed
 in the official [MCP Registry](https://registry.modelcontextprotocol.io) as
 `io.github.bartlomein/oko`. This adds Oko's search tool for that folder only;
 the answer `oko setup` adds to each prompt in Claude Code, Codex, Cursor,
@@ -38,7 +39,7 @@ less install-oko.sh
 sh install-oko.sh
 ```
 
-The installer defaults to `v0.9.1`, the release it was published with. A draft or
+The installer defaults to `v1.0.0`, the release it was published with. A draft or
 private release is not anonymously downloadable.
 
 To select a version or custom absolute installation paths, set these variables
@@ -46,12 +47,12 @@ on the `sh` process (not on `curl`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bartlomein/oko/main/install.sh |
-  OKO_VERSION=v0.9.1 sh
+  OKO_VERSION=v1.0.0 sh
 ```
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OKO_VERSION` | `v0.9.1` | Published release to download; the `v` prefix is optional. |
+| `OKO_VERSION` | `v1.0.0` | Published release to download; the `v` prefix is optional. |
 | `OKO_INSTALL_DIR` | `~/.local/share/oko` | Version directories containing binaries and license notices. |
 | `OKO_BIN_DIR` | `~/.local/bin` | Directory containing the `oko` symlink. |
 
@@ -88,7 +89,7 @@ Download the matching archive and `SHA256SUMS` from
 In the download directory, substitute your chosen filename:
 
 ```sh
-archive=oko-v0.9.1-aarch64-apple-darwin.tar.gz
+archive=oko-v1.0.0-aarch64-apple-darwin.tar.gz
 grep "  ${archive}$" SHA256SUMS | shasum -a 256 -c - &&
 tar -xzf "$archive" &&
 "./${archive%.tar.gz}/oko" --version
@@ -170,6 +171,21 @@ configured project. For a source installation, update your checkout, rerun
 context before its first turn, so it skips a round of searching. Other prompts get
 nothing. `--no-prefetch` leaves it out. See [the MCP guide](mcp.md) for how it
 decides.
+
+### Upgrading to 1.0.0
+
+Run `oko upgrade`. Oko now ranks with [Lupa](lupa.md), a small open model that
+runs on your computer: free, no key, and your code is not sent anywhere to be
+ranked.
+
+- **New to Oko:** `oko setup` offers to download Lupa (once per computer).
+- **Already using Jev:** nothing changes when you upgrade. You stay on Jev, and
+  the next `oko setup` you run yourself asks once whether to switch.
+  `oko ranker lupa` and `oko ranker jev` switch at any time.
+- **Claude Desktop bundle:** still ranks with Jev and asks for a TypeSafe key.
+
+New commands: `oko lupa install|start|stop|status|idle` and `oko ranker`
+([commands](commands.md)).
 
 ### Upgrading to 0.9.1
 
