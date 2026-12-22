@@ -619,7 +619,9 @@ fn environment_and_offline_mode_bypass_unreadable_env_file() {
 fn the_commands_page_holds_what_help_prints() {
     let page =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/commands.md")).unwrap();
-    for name in ["", "setup", "lupa", "upgrade", "auth", "stats", "mcp"] {
+    for name in [
+        "", "setup", "lupa", "ranker", "upgrade", "auth", "stats", "mcp",
+    ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_oko"));
         if !name.is_empty() {
             command.arg(name);
@@ -632,4 +634,48 @@ fn the_commands_page_holds_what_help_prints() {
             "docs/commands.md is stale for `oko {name}`: run python3 scripts/render-commands.py"
         );
     }
+}
+
+#[test]
+fn ranker_shows_and_saves_the_choice_and_the_environment_wins() {
+    let temp = tempfile::tempdir().unwrap();
+    let oko = |args: &[&str], env: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oko"));
+        command
+            .current_dir(temp.path())
+            .arg("ranker")
+            .args(args)
+            .env("OKO_CONFIG_DIR", temp.path().join("config"))
+            .env("OKO_LUPA_HOME", temp.path().join("no-lupa-here"))
+            .env_remove("OKO_RERANKER")
+            .env_remove("OKO_RERANKER_URL")
+            .env("TYPESAFE_API_KEY", "a-key");
+        if let Some(value) = env {
+            command.env("OKO_RERANKER", value);
+        }
+        let output = command.output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let (ok, said) = oko(&[], None);
+    assert!(ok && said.contains("Ranker: lupa (the default)"), "{said}");
+    assert!(said.contains("oko lupa install"), "{said}");
+    let (ok, said) = oko(&["jev"], None);
+    assert!(ok && said.contains("ranks with Jev"), "{said}");
+    let (_, said) = oko(&[], None);
+    assert!(said.contains("Ranker: jev (your saved choice)"), "{said}");
+    let (_, said) = oko(&[], Some("lupa"));
+    assert!(
+        said.contains("Ranker: lupa (OKO_RERANKER in this shell)"),
+        "{said}"
+    );
+    assert!(oko(&["lupa"], None).0);
+    assert!(
+        oko(&[], None)
+            .1
+            .contains("Ranker: lupa (your saved choice)")
+    );
+    assert!(!oko(&["clef"], None).0);
 }

@@ -1478,9 +1478,9 @@ impl OkoServer {
             ));
         }
         if found.lexical_fallback.is_some() {
-            notes.push_str(
+            notes.push_str(oko::lupa::fallback_note().unwrap_or(
                 "The relevance ranker did not respond, so these are keyword matches in keyword order; treat them as leads and verify them.\n",
-            );
+            ));
         }
         // A batch collects each question's floor notes; one copy of each.
         let mut shown_notes = std::collections::HashSet::new();

@@ -2,3 +2,5 @@
 # model server by themselves; an installed Oko does. See src/lupa.rs.
 [env]
 OKO_LUPA_AUTOSTART = "0"
+# ...and never read this computer's saved choices (`oko ranker`).
+OKO_CONFIG_DIR = { value = "target/no-saved-settings", relative = true }

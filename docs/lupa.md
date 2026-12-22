@@ -59,11 +59,29 @@ oko lupa stop
 Until Lupa is installed, searches still work and come back in keyword order.
 `oko ask` and `oko setup` say so; nothing fails.
 
-To use another ranker instead, set `OKO_RERANKER` where your coding agent
-starts: `jev` for TypeSafe's hosted Jev (needs a key, see
-[configuration](configuration.md)), or `rerank-api` with `OKO_RERANKER_URL` for
-any server that speaks the Cohere/Jina rerank API. With a server URL of your
-own, Oko installs, starts and stops nothing.
+An agent is told the same thing in its search results, with the one command
+to pass on to you.
+
+## Lupa or Jev
+
+```sh
+oko ranker       # show which model ranks your results
+oko ranker jev   # TypeSafe's hosted Jev (needs a key, see configuration)
+oko ranker lupa  # back to Lupa
+```
+
+The choice is saved once and applies to every project, including agents that
+are already running. Run `oko setup` again in a project afterwards so its
+instructions match the ranker.
+
+If you used Oko with Jev before Lupa became the default, nothing changes when
+you upgrade: you stay on Jev, and the next `oko setup` you run yourself asks
+once whether you want to switch.
+
+`OKO_RERANKER` in the environment wins over the saved choice. It also takes
+`rerank-api` with `OKO_RERANKER_URL`, for any server that speaks the
+Cohere/Jina rerank API ([configuration](configuration.md)). With a server URL
+of your own, Oko installs, starts and stops nothing.
 
 ## Settings
 

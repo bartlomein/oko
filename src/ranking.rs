@@ -157,6 +157,70 @@ pub const DEFAULT_RERANKER: &str = "lupa";
 /// the local server in the Lupa repository (`scripts/serve.py`).
 pub const LUPA_DEFAULT_URL: &str = "http://127.0.0.1:8732";
 
+/// The choice `oko ranker` saved: which reranker, and whether the user made
+/// it. Setup saves `jev` unasked for someone who already uses Jev and has no
+/// Lupa yet, so an upgrade never drops them to keyword order; they are asked
+/// the next time setup can ask.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedRanker {
+    pub name: String,
+    pub asked: bool,
+}
+
+/// Where Oko keeps choices that apply to every project: `OKO_CONFIG_DIR`,
+/// else `oko` under the user's configuration directory.
+pub fn settings_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("OKO_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::config_dir().map(|path| path.join("oko")))
+        .map(|directory| directory.join("settings.json"))
+}
+
+/// The saved reranker choice in `file`, if it names one Oko knows.
+pub fn saved_ranker_in(file: &std::path::Path) -> Option<SavedRanker> {
+    let value: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let name = value["ranker"].as_str()?;
+    matches!(name, "lupa" | "jev").then(|| SavedRanker {
+        name: name.into(),
+        asked: value["asked"].as_bool().unwrap_or(true),
+    })
+}
+
+pub fn saved_ranker() -> Option<SavedRanker> {
+    saved_ranker_in(&settings_file()?)
+}
+
+/// Saves the reranker for every project, keeping the file's other choices.
+pub fn save_ranker(name: &str, asked: bool) -> Result<()> {
+    let file =
+        settings_file().context("Cannot find a configuration directory; set OKO_CONFIG_DIR.")?;
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let mut value = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    value["ranker"] = json!(name);
+    value["asked"] = json!(asked);
+    std::fs::write(&file, serde_json::to_vec_pretty(&value)?)
+        .with_context(|| format!("Cannot write {}", file.display()))
+}
+
+/// A setting as Oko reads it: this process's environment, and for
+/// `OKO_RERANKER` the choice `oko ranker` saved when the environment names
+/// none. Read on every call, so a running server follows a new choice.
+pub fn setting(name: &str) -> Option<String> {
+    env_value(name).or_else(|| {
+        (name == "OKO_RERANKER")
+            .then(saved_ranker)
+            .flatten()
+            .map(|saved| saved.name)
+    })
+}
+
 /// Which model judges Oko's candidates, chosen with `OKO_RERANKER`:
 ///
 /// - `jev`: TypeSafe's hosted Jev (needs a TypeSafe key; reads previews).
@@ -196,7 +260,7 @@ impl Backend {
     /// The backend `OKO_RERANKER` names, or the default. An unknown name or a
     /// malformed setting is an error, never a silent fall back to another model.
     pub fn from_env() -> Result<Self> {
-        Self::from_lookup(env_value)
+        Self::from_lookup(setting)
     }
 
     /// [`Backend::from_env`] with the settings read through `lookup`.

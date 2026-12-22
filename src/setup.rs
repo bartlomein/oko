@@ -38,7 +38,7 @@ const GUIDANCE_LUPA: &str = concat!(
 /// The instructions `oko setup` writes: Lupa's short text when Lupa is the
 /// reranker in use, which an offline project (`--no-jev`) never is.
 fn guidance(offline: bool) -> &'static str {
-    guidance_for(!offline && uses_lupa(|name| std::env::var(name).ok()))
+    guidance_for(!offline && uses_lupa(oko::ranking::setting))
 }
 /// Whether the settings read through `lookup` choose Lupa. A setting that
 /// does not parse is not Lupa: the search will report it.
@@ -1232,6 +1232,10 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     let rg_source = ripgrep(&source)?;
     let wants = |client| options.clients.contains(&client);
     refuse_redirected_dirs(&options)?;
+    if !options.offline {
+        // Before the instructions are chosen: they differ by reranker.
+        choose_ranker(&options.root, options.quiet)?;
+    }
     fs::create_dir_all(&options.install)?;
     let install = options.install.canonicalize()?;
     let executable = install.join(executable_name("oko"));
@@ -1322,6 +1326,46 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     );
     Ok(())
 }
+/// Someone who already ranks with Jev is asked once whether to move to Lupa,
+/// now the default. Until setup can ask (an upgrade runs it without a
+/// terminal), their choice is saved as Jev, so nothing changes under them.
+/// New users, who have no key, are not asked: they get Lupa.
+fn choose_ranker(root: &Path, quiet: bool) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    let named = env::var("OKO_RERANKER").is_ok_and(|value| !value.trim().is_empty());
+    let saved = oko::ranking::saved_ranker();
+    if named || saved.as_ref().is_some_and(|saved| saved.asked) {
+        return Ok(());
+    }
+    let has_lupa = oko::lupa::home().is_ok_and(|home| oko::lupa::installed(&home));
+    let has_key = crate::auth::api_key(root)
+        .ok()
+        .flatten()
+        .is_some_and(|key| !crate::config::trim(&key).is_empty());
+    if has_lupa || !has_key {
+        return Ok(());
+    }
+    if quiet || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        if saved.is_none() {
+            oko::ranking::save_ranker("jev", false)?;
+        }
+        return Ok(());
+    }
+    print!(
+        "Oko now ranks with Lupa: free, and it runs on this computer (about 1 GB to download).\nSwitch to Lupa, or keep Jev? [lupa/jev] (default: lupa) "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    let choice = if answer.trim().eq_ignore_ascii_case("jev") {
+        "jev"
+    } else {
+        "lupa"
+    };
+    oko::ranking::save_ranker(choice, true)?;
+    println!("Saved. Change it any time with `oko ranker lupa` or `oko ranker jev`.");
+    Ok(())
+}
 /// Lupa, when Oko looks after it: started if it is on this computer, offered
 /// once if it is not. Declining leaves setup complete; searches then come back
 /// in keyword order until `oko lupa install` is run.
@@ -1354,9 +1398,7 @@ fn lupa_step(quiet: bool) -> Result<()> {
     ) {
         oko::lupa::install()
     } else {
-        println!(
-            "{later}\nTo keep using Jev instead, set OKO_RERANKER=jev where your coding agent starts."
-        );
+        println!("{later}\nTo rank with Jev instead, run `oko ranker jev`.");
         Ok(())
     }
 }

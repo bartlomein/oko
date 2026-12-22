@@ -9,6 +9,7 @@ Every Oko command, with the help text the tool itself prints. This page is gener
 | --- | --- | --- |
 | [`oko setup`](#oko-setup) | Connect Oko to a coding tool in a project | [mcp](mcp.md#set-up-a-project) |
 | [`oko lupa`](#oko-lupa) | Install, start or stop Lupa, the local ranking model | [lupa](lupa.md) |
+| [`oko ranker`](#oko-ranker) | Show or switch the model that ranks results: Lupa or Jev | [lupa](lupa.md#lupa-or-jev) |
 | [`oko upgrade`](#oko-upgrade) | Install the latest Oko release | [installation](installation.md) |
 | [`oko auth`](#oko-auth) | Save or remove a TypeSafe key (only for the Jev ranker) | [configuration](configuration.md) |
 | [`oko stats`](#oko-stats) | What Jev ranking has cost you | [configuration](configuration.md) |
@@ -25,6 +26,7 @@ Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTOR
        oko mcp [--root DIRECTORY] [--no-jev]
        oko auth login|status|logout
        oko lupa install|start|stop|status|idle [MINUTES|never]
+       oko ranker [lupa|jev]
        oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] "question"
        oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] "question"
        oko stats [--days N] [--json]
@@ -33,7 +35,7 @@ Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTOR
 
 Each command explains itself: oko setup --help, oko lupa --help, and so on.
 Lupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.
-OKO_RERANKER=jev uses TypeSafe's hosted Jev instead and needs a key: oko auth login, TYPESAFE_API_KEY or .env.
+oko ranker jev uses TypeSafe's hosted Jev instead, which needs a key: oko auth login, TYPESAFE_API_KEY or .env.
 --intent defaults to implementation for ask, general for rank.
 --deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.
 --no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.
@@ -78,6 +80,16 @@ Usage: oko lupa install        Download Lupa (about 1 GB, once per computer) and
                                Show or set how long Lupa stays on without a search (default 60)
 
 Lupa is the local model that ranks Oko's search results. Oko starts it by itself when a search needs it, and it stops itself after an hour without a search.
+```
+
+## oko ranker
+
+```text
+Usage: oko ranker          Show which model ranks your search results
+       oko ranker lupa     Use Lupa: free, runs on this computer
+       oko ranker jev      Use Jev: TypeSafe's hosted model, needs a key
+
+The choice is saved once and applies to every project. OKO_RERANKER in the environment wins over it.
 ```
 
 ## oko upgrade

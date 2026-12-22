@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{env, fs::File, io::Read, path::Path, time::Instant};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko lupa install|start|stop|status|idle [MINUTES|never]\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nEach command explains itself: oko setup --help, oko lupa --help, and so on.\nLupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.\nOKO_RERANKER=jev uses TypeSafe's hosted Jev instead and needs a key: oko auth login, TYPESAFE_API_KEY or .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko lupa install|start|stop|status|idle [MINUTES|never]\n       oko ranker [lupa|jev]\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nEach command explains itself: oko setup --help, oko lupa --help, and so on.\nLupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.\noko ranker jev uses TypeSafe's hosted Jev instead, which needs a key: oko auth login, TYPESAFE_API_KEY or .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
 
 #[derive(Debug, PartialEq)]
 struct Arguments {
@@ -137,6 +137,57 @@ pub(crate) fn api_key(cwd: &Path) -> Result<Option<String>> {
         return Ok(Some(NO_TYPESAFE_KEY.into()));
     }
     auth::api_key(cwd)
+}
+
+const RANKER_USAGE: &str = "Usage: oko ranker          Show which model ranks your search results\n       oko ranker lupa     Use Lupa: free, runs on this computer\n       oko ranker jev      Use Jev: TypeSafe's hosted model, needs a key\n\nThe choice is saved once and applies to every project. OKO_RERANKER in the environment wins over it.";
+
+/// `oko ranker [lupa|jev]`: show or save which model ranks the results.
+fn ranker(args: &[String], cwd: &Path) -> Result<()> {
+    let env = env::var("OKO_RERANKER")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    match args {
+        [] => {
+            let backend = oko::ranking::Backend::from_env()?;
+            let from = if env.is_some() {
+                "OKO_RERANKER in this shell"
+            } else if oko::ranking::saved_ranker().is_some() {
+                "your saved choice"
+            } else {
+                "the default"
+            };
+            println!("Ranker: {} ({from}).", backend.name());
+            if oko::lupa::managed() && !oko::lupa::installed(&oko::lupa::home()?) {
+                println!("Lupa is not installed yet: run `oko lupa install`.");
+            }
+            Ok(())
+        }
+        [name] if name == "lupa" || name == "jev" => {
+            oko::ranking::save_ranker(name, true)?;
+            println!(
+                "Saved. Oko now ranks with {}, in every project.",
+                if name == "lupa" { "Lupa" } else { "Jev" }
+            );
+            if env.is_some() {
+                println!("Note: OKO_RERANKER is set in this shell and wins over the saved choice.");
+            }
+            if name == "lupa" && !oko::lupa::installed(&oko::lupa::home()?) {
+                println!(
+                    "Lupa is not installed yet: run `oko lupa install` (about 1 GB, once per computer)."
+                );
+            }
+            if name == "jev" && auth::api_key(cwd).ok().flatten().is_none() {
+                println!("No TypeSafe key is saved yet: run `oko auth login`.");
+            }
+            println!("Run `oko setup` again in your projects so their instructions match.");
+            Ok(())
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{RANKER_USAGE}");
+            Ok(())
+        }
+        _ => bail!("{RANKER_USAGE}"),
+    }
 }
 
 /// Before a search typed in a terminal: Lupa's server, started and waited for
@@ -1029,6 +1080,9 @@ fn run() -> Result<()> {
     if args.first().is_some_and(|arg| arg == "lupa") {
         return oko::lupa::run(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "ranker") {
+        return ranker(&args[1..], &cwd);
+    }
     if args.first().is_some_and(|arg| arg == "hook") {
         // A prompt hook never waits for Lupa: it starts it for the next prompt.
         oko::lupa::autostart();
@@ -1079,7 +1133,7 @@ fn run() -> Result<()> {
                 if ranking.method == "input" {
                     "input-order (--no-jev)"
                 } else {
-                    "jev"
+                    ranking.method.as_str()
                 },
                 parsed.question
             );
@@ -1239,7 +1293,7 @@ fn run() -> Result<()> {
                 if parsed.offline {
                     "lexical-only (--no-jev)"
                 } else {
-                    "jev"
+                    oko::ranking::Backend::from_env().map_or("jev", |backend| backend.name())
                 },
                 parsed.question
             );
@@ -1271,8 +1325,8 @@ fn main() {
             let command = env::args().nth(1);
             let name = match command.as_deref() {
                 Some(
-                    "ask" | "rank" | "mcp" | "hook" | "auth" | "setup" | "lupa" | "upgrade"
-                    | "stats" | "benchmark" | "benchmark-items",
+                    "ask" | "rank" | "mcp" | "hook" | "auth" | "setup" | "lupa" | "ranker"
+                    | "upgrade" | "stats" | "benchmark" | "benchmark-items",
                 ) => command.as_deref(),
                 _ => None,
             };

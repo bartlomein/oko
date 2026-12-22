@@ -76,7 +76,7 @@ pub fn manages(lookup: impl Fn(&str) -> Option<String>) -> bool {
 
 /// [`manages`] for this process's environment.
 pub fn managed() -> bool {
-    manages(|name| std::env::var(name).ok())
+    manages(crate::ranking::setting)
 }
 
 /// The one folder every project shares: `OKO_LUPA_HOME`, else `oko/lupa`
@@ -172,6 +172,20 @@ pub fn ensure(wait: Duration) -> Result<State> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Why a search came back in keyword order, when Lupa is the reason: said to
+/// the agent, which can pass the one command on to its user.
+pub fn fallback_note() -> Option<&'static str> {
+    if !managed() || health().is_some() {
+        return None;
+    }
+    let installed = home().is_ok_and(|home| installed(&home));
+    Some(if installed {
+        "Lupa, Oko's ranking model, is still starting, so these are keyword matches in keyword order; treat them as leads and verify them. The next search will be ranked.\n"
+    } else {
+        "Lupa, Oko's ranking model, is not installed on this computer, so these are keyword matches in keyword order; treat them as leads and verify them. Tell the user once: run `oko lupa install` to get ranked results.\n"
+    })
 }
 
 /// [`ensure`] for callers that must never fail or print: the MCP server and
@@ -633,6 +647,35 @@ mod tests {
         ] {
             fs::write(temp.path().join("settings.json"), damaged).unwrap();
             assert_eq!(saved_idle_minutes(temp.path()), None);
+        }
+    }
+
+    #[test]
+    fn the_saved_ranker_is_read_back_and_only_known_names_count() {
+        use crate::ranking::{SavedRanker, saved_ranker_in};
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("settings.json");
+        assert_eq!(saved_ranker_in(&file), None);
+        fs::write(&file, r#"{"ranker":"jev","asked":false,"other":1}"#).unwrap();
+        assert_eq!(
+            saved_ranker_in(&file),
+            Some(SavedRanker {
+                name: "jev".into(),
+                asked: false
+            })
+        );
+        // A choice written by hand counts as made.
+        fs::write(&file, r#"{"ranker":"lupa"}"#).unwrap();
+        assert_eq!(
+            saved_ranker_in(&file),
+            Some(SavedRanker {
+                name: "lupa".into(),
+                asked: true
+            })
+        );
+        for unusable in ["not json", r#"{"ranker":"clef"}"#, r#"{"ranker":3}"#] {
+            fs::write(&file, unusable).unwrap();
+            assert_eq!(saved_ranker_in(&file), None);
         }
     }
 
