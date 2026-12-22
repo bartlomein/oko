@@ -612,3 +612,24 @@ fn environment_and_offline_mode_bypass_unreadable_env_file() {
         .unwrap();
     assert_eq!(success(output)["ranking"], "input");
 }
+
+/// docs/commands.md is generated from the help text (scripts/render-commands.py):
+/// a changed help text with a stale page fails here.
+#[test]
+fn the_commands_page_holds_what_help_prints() {
+    let page =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/commands.md")).unwrap();
+    for name in ["", "setup", "lupa", "upgrade", "auth", "stats", "mcp"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oko"));
+        if !name.is_empty() {
+            command.arg(name);
+        }
+        let output = command.arg("--help").output().unwrap();
+        assert!(output.status.success(), "oko {name} --help");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            page.contains(&format!("```text\n{}\n```", help.trim_matches('\n'))),
+            "docs/commands.md is stale for `oko {name}`: run python3 scripts/render-commands.py"
+        );
+    }
+}

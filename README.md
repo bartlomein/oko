@@ -125,6 +125,21 @@ oko stats                     # what ranking has cost you
 
 More in [search options](docs/search.md).
 
+## Commands
+
+| Command | What it is for |
+| --- | --- |
+| `oko setup` | Connect Oko to a coding tool in a project |
+| `oko lupa install` | Download Lupa, the local ranking model (once per computer) |
+| `oko lupa status` · `start` · `stop` · `idle` | See or control Lupa; it starts and stops by itself |
+| `oko ask "question"` | Search a project from the terminal |
+| `oko rank --input items.json "question"` | Rank documents of your own |
+| `oko upgrade` | Install the latest Oko release |
+| `oko auth login` · `status` · `logout` | Save or remove a TypeSafe key (only for the Jev ranker) |
+| `oko stats` | What Jev ranking has cost you |
+
+Every command and its options: [Commands](docs/commands.md), or `oko --help`.
+
 ## How it works
 
 Oko searches your project locally (keywords, symbols and file structure), then
@@ -140,7 +155,9 @@ code question as you send it.
 | I want to… | Guide |
 | --- | --- |
 | Install, upgrade or troubleshoot | [Installation](docs/installation.md) |
+| See every command and its options | [Commands](docs/commands.md) |
 | Connect a tool by hand, or understand the MCP tool | [Client setup](docs/clients.md) · [MCP reference](docs/mcp.md) |
+| Install, start or stop Lupa, the local ranking model | [Lupa](docs/lupa.md) |
 | Configure keys, `.env` or caching | [Configuration](docs/configuration.md) |
 | Capture ranking, response-fitting and session-memory decisions locally | [Diagnostic capture](docs/diagnostics.md) |
 | Search from the terminal, or rank my own documents | [Search](docs/search.md) · [Document ranking](docs/ranking.md) |
