@@ -1001,6 +1001,13 @@ fn clef_and_openai_are_chosen_by_name_without_typesafe() {
     };
     assert!(flash.url.ends_with("/ai/run/@cf/cloudflare/clef-flash"));
     assert_eq!(flash.model, "clef-flash");
+    let Backend::Decisions(second) =
+        with(&[[("OKO_RERANKER", "clef-2")].as_slice(), &cf].concat()).unwrap()
+    else {
+        panic!()
+    };
+    assert!(second.url.ends_with("/ai/run/@cf/cloudflare/clef-2"));
+    assert_eq!((second.name, second.model), ("clef-2", "clef-2"));
     let Backend::Decisions(openai) =
         with(&[("OKO_RERANKER", "openai"), ("OPENAI_API_KEY", "k")]).unwrap()
     else {

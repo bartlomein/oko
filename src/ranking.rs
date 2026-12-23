@@ -155,7 +155,7 @@ impl RankingIntent {
 pub const DEFAULT_RERANKER: &str = "lupa";
 /// The rankers `oko ranker` can save. `rerank-api` also needs a URL, so it is
 /// chosen in the environment only.
-pub const SAVED_RANKERS: [&str; 5] = ["lupa", "jev", "clef", "clef-flash", "openai"];
+pub const SAVED_RANKERS: [&str; 6] = ["lupa", "jev", "clef", "clef-2", "clef-flash", "openai"];
 /// Where `oko` looks for Lupa when `OKO_RERANKER=lupa` and no URL is given:
 /// the local server in the Lupa repository (`scripts/serve.py`).
 pub const LUPA_DEFAULT_URL: &str = "http://127.0.0.1:8732";
@@ -245,7 +245,7 @@ pub fn setting(name: &str) -> Option<String> {
 /// Hosted decision models are asked exactly what Jev is (the same state, one
 /// yes/no question per candidate, the same byte-budgeted previews):
 ///
-/// - `clef` and `clef-flash`: Cloudflare's models on Workers AI, with
+/// - `clef`, `clef-2` and `clef-flash`: Cloudflare's models on Workers AI, with
 ///   `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
 /// - `openai`: OpenAI's Decisions API with `OPENAI_API_KEY`; each candidate is
 ///   a `predicate` question and its probability is the relevance.
@@ -274,7 +274,7 @@ pub const OPENAI_DECISIONS_MODEL: &str = "gpt-6-luna";
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionBackend {
     pub api: DecisionApi,
-    /// `clef`, `clef-flash` or `openai`: reported as the ranking method.
+    /// `clef`, `clef-2`, `clef-flash` or `openai`: reported as the ranking method.
     pub name: &'static str,
     pub url: String,
     /// Sent as `model`.
@@ -312,10 +312,11 @@ impl Backend {
             "lupa" => "lupa",
             "rerank-api" => "rerank-api",
             "clef" => return Self::clef("clef", &lookup),
+            "clef-2" => return Self::clef("clef-2", &lookup),
             "clef-flash" => return Self::clef("clef-flash", &lookup),
             "openai" => return Self::openai(&lookup),
             other => bail!(
-                "Unknown OKO_RERANKER: {other}. Use lupa, jev, clef, clef-flash, openai or rerank-api."
+                "Unknown OKO_RERANKER: {other}. Use lupa, jev, clef, clef-2, clef-flash, openai or rerank-api."
             ),
         };
         let base = match (lookup("OKO_RERANKER_URL"), name) {
@@ -346,7 +347,7 @@ impl Backend {
         }))
     }
 
-    /// Cloudflare's `model` (`clef` or `clef-flash`) on Workers AI.
+    /// Cloudflare's `model` (`clef`, `clef-2` or `clef-flash`) on Workers AI.
     fn clef(model: &'static str, lookup: &impl Fn(&str) -> Option<String>) -> Result<Self> {
         let url = match lookup("OKO_RERANKER_URL") {
             Some(url) => url,
@@ -422,10 +423,14 @@ impl Backend {
                 shown_first: false,
                 connected_weight: 1.0,
             },
-            Self::Decisions(decisions) if decisions.name == "clef" => FinalOrder {
-                shown_first: false,
-                connected_weight: 0.7,
-            },
+            // Clef 2 replaces Clef with the same questions and scale, so it
+            // starts from Clef's values (not tuned on its own yet).
+            Self::Decisions(decisions) if matches!(decisions.name, "clef" | "clef-2") => {
+                FinalOrder {
+                    shown_first: false,
+                    connected_weight: 0.7,
+                }
+            }
             Self::Decisions(decisions) if decisions.api == DecisionApi::OpenAi => FinalOrder {
                 shown_first: false,
                 connected_weight: 0.4,

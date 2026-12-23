@@ -26,7 +26,7 @@ Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTOR
        oko mcp [--root DIRECTORY] [--no-jev]
        oko auth login|status|logout
        oko lupa install|start|stop|status|idle [MINUTES|never]
-       oko ranker [lupa|jev|clef|clef-flash|openai]
+       oko ranker [lupa|jev|clef|clef-2|clef-flash|openai]
        oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] "question"
        oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] "question"
        oko stats [--days N] [--json]
@@ -88,7 +88,7 @@ Lupa is the local model that ranks Oko's search results. Oko starts it by itself
 Usage: oko ranker          Show which model ranks your search results
        oko ranker lupa     Use Lupa: free, runs on this computer
        oko ranker jev      Use Jev: TypeSafe's hosted model, needs a key
-       oko ranker clef     Use Clef: Cloudflare's hosted model (clef-flash: the smaller one)
+       oko ranker clef     Use Clef: Cloudflare's hosted model (clef-2: the newer one, clef-flash: the smaller one)
        oko ranker openai   Use OpenAI's Decisions API
 
 The choice is saved once and applies to every project. OKO_RERANKER in the environment wins over it.

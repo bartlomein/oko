@@ -12,7 +12,7 @@
   reads as a code question is searched as you send it, so its first paragraph
   is the question. Deep mode (`oko ask --deep`), which needs Jev, can send more
   snippets across several requests.
-- **Ranking with Clef or OpenAI (`oko ranker clef`, `clef-flash` or
+- **Ranking with Clef or OpenAI (`oko ranker clef`, `clef-2`, `clef-flash` or
   `openai`):** the same question and snippets are sent to Cloudflare or OpenAI
   instead, with your own key.
 - **No ranking model:** `--no-jev` searches in keyword order without any

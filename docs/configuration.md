@@ -11,7 +11,7 @@ see [lupa](lupa.md) for installing it, turning it on and off, and its settings.
 ```sh
 oko ranker       # Show which model ranks your results
 oko ranker jev   # Use TypeSafe's hosted Jev (needs a key, below)
-oko ranker clef  # Use Cloudflare's hosted Clef (or clef-flash, the smaller one)
+oko ranker clef  # Use Cloudflare's hosted Clef (or clef-2, the newer one, or clef-flash, the smaller one)
 oko ranker openai # Use OpenAI's Decisions API
 oko ranker lupa  # Back to Lupa
 ```
@@ -26,7 +26,7 @@ them. Set them where your coding agent starts, not only in one terminal:
 
 | Ranker | Needs |
 |---|---|
-| `clef`, `clef-flash` | `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token that may run Workers AI) |
+| `clef`, `clef-2`, `clef-flash` | `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token that may run Workers AI) |
 | `openai` | `OPENAI_API_KEY` |
 
 Both are paid services billed by their provider. `oko stats` counts Jev only.
