@@ -587,10 +587,18 @@ fn only_a_scoring_models_answer_opens_with_the_header_that_points_at_the_files()
     // Jev and a reranker setting that names none: the header as it was,
     // whatever the switch says.
     let jev = backend(&[("OKO_RERANKER", "jev")]);
+    let clef = backend(&[
+        ("OKO_RERANKER", "clef"),
+        ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
+        ("CLOUDFLARE_API_TOKEN", "t"),
+    ]);
+    let openai = backend(&[("OKO_RERANKER", "openai"), ("OPENAI_API_KEY", "k")]);
+    assert!(matches!(clef, Ok(Backend::Decisions(_))));
+    assert!(matches!(openai, Ok(Backend::Decisions(_))));
     let unknown = backend(&[("OKO_RERANKER", "nonsense")]);
     assert_eq!(jev.as_ref().ok(), Some(&Backend::Jev));
     assert!(unknown.is_err());
-    for backend in [&jev, &unknown] {
+    for backend in [&jev, &clef, &openai, &unknown] {
         for setting in [None, Some("0"), Some("1"), Some(""), Some("on")] {
             let hint = read_hints(setting, backend.as_ref().ok());
             assert!(!hint, "{backend:?} {setting:?}");
@@ -645,11 +653,19 @@ fn refilling_is_for_scoring_models_only_and_zero_turns_it_off() {
     // Jev and a reranker setting that names none: never, whatever the
     // switch says.
     let jev = backend(&[("OKO_RERANKER", "jev")]);
+    let clef = backend(&[
+        ("OKO_RERANKER", "clef"),
+        ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
+        ("CLOUDFLARE_API_TOKEN", "t"),
+    ]);
+    let openai = backend(&[("OKO_RERANKER", "openai"), ("OPENAI_API_KEY", "k")]);
+    assert!(matches!(clef, Ok(Backend::Decisions(_))));
+    assert!(matches!(openai, Ok(Backend::Decisions(_))));
     let unknown = backend(&[("OKO_RERANKER", "nonsense")]);
     let no_url = backend(&[("OKO_RERANKER", "rerank-api")]);
     assert_eq!(jev.as_ref().ok(), Some(&Backend::Jev));
     assert!(unknown.is_err() && no_url.is_err());
-    for backend in [&jev, &unknown, &no_url] {
+    for backend in [&jev, &clef, &openai, &unknown, &no_url] {
         for setting in settings {
             assert_eq!(
                 refills(setting, backend.as_ref().ok()),

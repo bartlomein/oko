@@ -7,7 +7,10 @@ use super::*;
 /// which reads whole chunks, gets the provider's full timeout by default.
 pub(super) fn rank_patience() -> Duration {
     let default = match oko::ranking::Backend::from_env() {
-        Ok(oko::ranking::Backend::Jev) | Err(_) => JEV_PATIENCE,
+        // Hosted decision models get Jev's patience.
+        Ok(oko::ranking::Backend::Jev | oko::ranking::Backend::Decisions(_)) | Err(_) => {
+            JEV_PATIENCE
+        }
         Ok(oko::ranking::Backend::Api(_)) => oko::ranking::RANK_TIMEOUT,
     };
     std::env::var("OKO_JEV_TIMEOUT_MS")
@@ -19,7 +22,7 @@ pub(super) fn rank_patience() -> Duration {
 }
 
 /// The prompt hook's wait for each ranking call, OKO_PREFETCH_TIMEOUT_MS
-/// overriding: Jev keeps 2.5 s, a model served on this machine gets
+/// overriding: Jev and the hosted decision models keep 2.5 s, a model served on this machine gets
 /// [`PREFETCH_LOCAL_PATIENCE`].
 pub(super) fn prefetch_patience() -> Duration {
     let default = match oko::ranking::Backend::from_env() {

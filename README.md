@@ -163,7 +163,7 @@ More in [search options](docs/search.md).
 | `oko setup` | Connect Oko to a coding tool in a project |
 | `oko lupa install` | Download Lupa, the local ranking model (once per computer) |
 | `oko lupa status` · `start` · `stop` · `idle` | See or control Lupa; it starts and stops by itself |
-| `oko ranker` · `oko ranker jev` | Show or switch the ranking model: Lupa (default) or Jev |
+| `oko ranker` · `oko ranker jev` | Show or switch the ranking model: Lupa (default), Jev, Clef or OpenAI |
 | `oko ask "question"` | Search a project from the terminal |
 | `oko rank --input items.json "question"` | Rank documents of your own |
 | `oko upgrade` | Install the latest Oko release |

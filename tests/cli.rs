@@ -102,10 +102,11 @@ fn mock_run(
 ) -> (Output, String, Value) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    command.env(
-        "TYPESAFE_BASE_URL",
-        format!("http://{}", listener.local_addr().unwrap()),
-    );
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    command
+        .env("TYPESAFE_BASE_URL", &url)
+        // Where the other hosted rankers go; Jev does not read it.
+        .env("OKO_RERANKER_URL", &url);
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
@@ -677,5 +678,66 @@ fn ranker_shows_and_saves_the_choice_and_the_environment_wins() {
             .1
             .contains("Ranker: lupa (your saved choice)")
     );
-    assert!(!oko(&["clef"], None).0);
+    let (ok, said) = oko(&["clef"], None);
+    assert!(ok && said.contains("ranks with Clef"), "{said}");
+    assert!(said.contains("CLOUDFLARE_API_TOKEN"), "{said}");
+    assert!(oko(&["clef-flash"], None).0);
+    let (ok, said) = oko(&["openai"], None);
+    assert!(ok && said.contains("OPENAI_API_KEY"), "{said}");
+    // Without its key the ranker is an error, never another model.
+    assert!(!oko(&[], None).0);
+    assert!(!oko(&["rerank-api"], None).0);
+    assert!(!oko(&["no-such-ranker"], None).0);
+}
+
+/// Clef and OpenAI over the wire: the right key, the model named, one
+/// question per candidate, and the answer read back as the ranking.
+#[test]
+fn clef_and_openai_rank_with_their_own_keys_and_request_shapes() {
+    for (name, model) in [
+        ("clef", "clef"),
+        ("clef-flash", "clef-flash"),
+        ("openai", "gpt-6-luna"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        input(temp.path());
+        let mut run = command(temp.path());
+        run.env("OKO_RERANKER", name)
+            .env("CLOUDFLARE_API_TOKEN", "cloudflare-key")
+            .env("OPENAI_API_KEY", "openai-key")
+            .env("TYPESAFE_API_KEY", "typesafe-key")
+            .args(["rank", "refund", "--input", "items.json", "--json"]);
+        let (output, headers, body) = mock_run(&mut run, move |_| {
+            if name == "openai" {
+                json!({"answers": [{"type": "predicate", "name": "candidate_1", "probability": 0.9}],
+                    "usage": {"input_tokens": 7}})
+            } else {
+                json!({"success": true, "result": {"model": name,
+                    "answers": {"candidate_1": {"type": "noul", "noul": 0.9}},
+                    "usage": {"input_tokens": 7, "output_tokens": 0}}})
+            }
+        });
+        let key = if name == "openai" {
+            "openai-key"
+        } else {
+            "cloudflare-key"
+        };
+        assert!(
+            headers.contains(&format!("authorization: bearer {key}")),
+            "{headers}"
+        );
+        assert!(!headers.contains("typesafe-key"));
+        assert_eq!(body["model"], model);
+        if name == "openai" {
+            assert_eq!(body["questions"][0]["type"], "predicate");
+            assert_eq!(body["input"][0]["content"][0]["type"], "input_json");
+        } else {
+            assert_eq!(body["questions"]["candidate_1"]["type"], "noul");
+            assert!(body["state"]["candidates"].is_array());
+        }
+        let said = success(output);
+        assert_eq!(said["ranking"], name);
+        assert_eq!(said["results"][0]["id"], "ticket");
+        assert_eq!(said["results"][0]["score"], 0.9);
+    }
 }

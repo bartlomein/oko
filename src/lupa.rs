@@ -691,7 +691,7 @@ mod tests {
                 asked: true
             })
         );
-        for unusable in ["not json", r#"{"ranker":"clef"}"#, r#"{"ranker":3}"#] {
+        for unusable in ["not json", r#"{"ranker":"rerank-api"}"#, r#"{"ranker":3}"#] {
             fs::write(&file, unusable).unwrap();
             assert_eq!(saved_ranker_in(&file), None);
         }

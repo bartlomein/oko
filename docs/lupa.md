@@ -79,6 +79,9 @@ If you used Oko with Jev before Lupa became the default, nothing changes when
 you upgrade: you stay on Jev, and the next `oko setup` you run yourself asks
 once whether you want to switch.
 
+Clef and OpenAI work too, with your own keys: see
+[configuration](configuration.md#ranking-model).
+
 `OKO_RERANKER` in the environment wins over the saved choice. It also takes
 `rerank-api` with `OKO_RERANKER_URL`, for any server that speaks the
 Cohere/Jina rerank API ([configuration](configuration.md)). With a server URL

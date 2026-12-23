@@ -11,13 +11,25 @@ see [lupa](lupa.md) for installing it, turning it on and off, and its settings.
 ```sh
 oko ranker       # Show which model ranks your results
 oko ranker jev   # Use TypeSafe's hosted Jev (needs a key, below)
+oko ranker clef  # Use Cloudflare's hosted Clef (or clef-flash, the smaller one)
+oko ranker openai # Use OpenAI's Decisions API
 oko ranker lupa  # Back to Lupa
 ```
 
 The choice is saved once and applies to every project; `OKO_CONFIG_DIR` moves
-the folder it is saved in. `OKO_RERANKER=jev` (or `lupa`) in the environment
-wins over the saved choice. `OKO_RERANKER=rerank-api` with `OKO_RERANKER_URL`
+the folder it is saved in. `OKO_RERANKER=jev` (or any other name
+above) in the environment wins over the saved choice. `OKO_RERANKER=rerank-api` with `OKO_RERANKER_URL`
 points Oko at any server that speaks the Cohere/Jina rerank API.
+
+Clef and OpenAI read their keys from the environment, and Oko does not save
+them. Set them where your coding agent starts, not only in one terminal:
+
+| Ranker | Needs |
+|---|---|
+| `clef`, `clef-flash` | `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token that may run Workers AI) |
+| `openai` | `OPENAI_API_KEY` |
+
+Both are paid services billed by their provider. `oko stats` counts Jev only.
 
 ## Configuration
 

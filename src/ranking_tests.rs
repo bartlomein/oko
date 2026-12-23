@@ -957,3 +957,147 @@ fn observed_http_stats_capture_bytes_status_duration_and_optional_usage() {
     let failed = mock_http(503, "{}", None, Some("HTTP 503"), true);
     assert_eq!(failed.len(), 1);
 }
+
+#[test]
+fn clef_and_openai_are_chosen_by_name_without_typesafe() {
+    use super::{Backend, DecisionApi};
+    let with = |pairs: &[(&str, &str)]| {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Backend::from_lookup(move |name| {
+            assert!(!name.starts_with("TYPESAFE_"), "read {name}");
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        })
+    };
+    let cf = [
+        ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
+        ("CLOUDFLARE_API_TOKEN", "t"),
+    ];
+    let Backend::Decisions(clef) =
+        with(&[[("OKO_RERANKER", "clef")].as_slice(), &cf].concat()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (clef.api, clef.name, clef.model),
+        (DecisionApi::Clef, "clef", "clef")
+    );
+    assert_eq!(
+        clef.url,
+        "https://api.cloudflare.com/client/v4/accounts/abc123/ai/run/@cf/cloudflare/clef"
+    );
+    assert_eq!(clef.key_var, "CLOUDFLARE_API_TOKEN");
+    assert!(!Backend::Decisions(clef.clone()).reads_whole_chunks());
+    assert!(!Backend::Decisions(clef).needs_typesafe_key());
+    let Backend::Decisions(flash) =
+        with(&[[("OKO_RERANKER", "clef-flash")].as_slice(), &cf].concat()).unwrap()
+    else {
+        panic!()
+    };
+    assert!(flash.url.ends_with("/ai/run/@cf/cloudflare/clef-flash"));
+    assert_eq!(flash.model, "clef-flash");
+    let Backend::Decisions(openai) =
+        with(&[("OKO_RERANKER", "openai"), ("OPENAI_API_KEY", "k")]).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (
+            openai.api,
+            openai.url.as_str(),
+            openai.model,
+            openai.key_var
+        ),
+        (
+            DecisionApi::OpenAi,
+            "https://api.openai.com/v1/decisions",
+            "gpt-6-luna",
+            "OPENAI_API_KEY"
+        )
+    );
+    for bad in [
+        vec![("OKO_RERANKER", "clef"), ("CLOUDFLARE_API_TOKEN", "t")],
+        vec![
+            ("OKO_RERANKER", "clef"),
+            ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
+        ],
+        vec![
+            ("OKO_RERANKER", "clef"),
+            ("CLOUDFLARE_ACCOUNT_ID", "a/b"),
+            ("CLOUDFLARE_API_TOKEN", "t"),
+        ],
+        [[("OKO_RERANKER", "clef-pro")].as_slice(), &cf].concat(),
+        vec![("OKO_RERANKER", "openai")],
+    ] {
+        assert!(with(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn decision_requests_carry_jevs_state_and_questions() {
+    use serde_json::json;
+    let items: Vec<_> = (0..12)
+        .map(|n| super::RankItem {
+            id: n.to_string(),
+            text: format!("fn f{n}() {{}}"),
+            source: Some(format!("src/{n}.rs:1-1")),
+        })
+        .collect();
+    let (jev, kept) = super::prepare_request_with_intent(
+        "where is f3",
+        &items,
+        super::RankingIntent::Implementation,
+    )
+    .unwrap();
+    assert_eq!(kept.len(), 12);
+    let clef = super::clef_request(&jev, "clef-flash").unwrap();
+    assert_eq!(clef["model"], "clef-flash");
+    assert_eq!(clef["state"], jev["state"]);
+    assert_eq!(clef["questions"], jev["questions"]);
+    let openai = super::openai_request(&jev, "gpt-6-luna").unwrap();
+    assert_eq!(openai["model"], "gpt-6-luna");
+    assert_eq!(openai["input"][0]["role"], "user");
+    assert_eq!(openai["input"][0]["content"][0]["type"], "input_json");
+    assert_eq!(openai["input"][0]["content"][0]["data"], jev["state"]);
+    let questions = openai["questions"].as_array().unwrap();
+    assert_eq!(questions.len(), 12);
+    for (index, question) in questions.iter().enumerate() {
+        let key = format!("candidate_{}", index + 1);
+        assert_eq!(question["type"], "predicate");
+        assert_eq!(question["name"], json!(key));
+        assert_eq!(
+            question["instructions"],
+            jev["questions"][&key]["instructions"]
+        );
+    }
+}
+
+#[test]
+fn a_decisions_response_must_answer_every_candidate_once() {
+    use serde_json::json;
+    let good = json!({"answers": [
+        {"type": "predicate", "name": "candidate_2", "probability": 0.8},
+        {"type": "refusal", "name": "candidate_1"},
+    ], "usage": {"input_tokens": 10}});
+    assert_eq!(super::openai_scores(&good, 2).unwrap(), (vec![0.0, 0.8], 1));
+    for bad in [
+        json!({"answers": [{"type": "predicate", "name": "candidate_1", "probability": 0.8}]}),
+        json!({"answers": [
+            {"type": "predicate", "name": "candidate_1", "probability": 0.8},
+            {"type": "predicate", "name": "candidate_1", "probability": 0.1}]}),
+        json!({"answers": [
+            {"type": "predicate", "name": "candidate_1", "probability": 1.8},
+            {"type": "predicate", "name": "candidate_2", "probability": 0.1}]}),
+        json!({"answers": [
+            {"type": "predicate", "name": "candidate_1", "probability": 0.8},
+            {"type": "predicate", "name": "candidate_3", "probability": 0.1}]}),
+        json!({"answers": {}}),
+    ] {
+        assert!(super::openai_scores(&bad, 2).is_err(), "{bad}");
+    }
+}

@@ -153,6 +153,9 @@ impl RankingIntent {
 /// this one line; every backend stays selectable by name. `OKO_RERANKER=jev`
 /// brings Jev back.
 pub const DEFAULT_RERANKER: &str = "lupa";
+/// The rankers `oko ranker` can save. `rerank-api` also needs a URL, so it is
+/// chosen in the environment only.
+pub const SAVED_RANKERS: [&str; 5] = ["lupa", "jev", "clef", "clef-flash", "openai"];
 /// Where `oko` looks for Lupa when `OKO_RERANKER=lupa` and no URL is given:
 /// the local server in the Lupa repository (`scripts/serve.py`).
 pub const LUPA_DEFAULT_URL: &str = "http://127.0.0.1:8732";
@@ -181,7 +184,7 @@ pub fn settings_file() -> Option<std::path::PathBuf> {
 pub fn saved_ranker_in(file: &std::path::Path) -> Option<SavedRanker> {
     let value: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let name = value["ranker"].as_str()?;
-    matches!(name, "lupa" | "jev").then(|| SavedRanker {
+    SAVED_RANKERS.contains(&name).then(|| SavedRanker {
         name: name.into(),
         asked: value["asked"].as_bool().unwrap_or(true),
     })
@@ -238,10 +241,48 @@ pub fn setting(name: &str) -> Option<String> {
 /// `OKO_RERANKER_SCORES=probability` (Lupa's `scripts/serve.py` returns raw
 /// logits; its threshold 0.5 was tuned on them); `rerank-api` reads
 /// probabilities unless told otherwise.
+///
+/// Hosted decision models are asked exactly what Jev is (the same state, one
+/// yes/no question per candidate, the same byte-budgeted previews):
+///
+/// - `clef` and `clef-flash`: Cloudflare's models on Workers AI, with
+///   `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
+/// - `openai`: OpenAI's Decisions API with `OPENAI_API_KEY`; each candidate is
+///   a `predicate` question and its probability is the relevance.
+///
+/// Neither reads a TypeSafe setting. `OKO_RERANKER_THRESHOLD` applies to both
+/// and `OKO_RERANKER_URL` replaces the endpoint (for tests and gateways).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Backend {
     Jev,
     Api(ApiBackend),
+    Decisions(DecisionBackend),
+}
+
+/// Which hosted decision API a [`DecisionBackend`] speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionApi {
+    /// Cloudflare Workers AI: Jev's System One request with `model` set.
+    Clef,
+    /// OpenAI `/v1/decisions`: the state as `input_json`, predicate questions.
+    OpenAi,
+}
+
+pub const OPENAI_DECISIONS_URL: &str = "https://api.openai.com/v1/decisions";
+pub const OPENAI_DECISIONS_MODEL: &str = "gpt-6-luna";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecisionBackend {
+    pub api: DecisionApi,
+    /// `clef`, `clef-flash` or `openai`: reported as the ranking method.
+    pub name: &'static str,
+    pub url: String,
+    /// Sent as `model`.
+    pub model: &'static str,
+    /// The environment variable holding the bearer token. Only its name is
+    /// kept here, so the key never appears in a debug print or test failure.
+    pub key_var: &'static str,
+    pub threshold: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -270,7 +311,12 @@ impl Backend {
             "jev" => return Ok(Self::Jev),
             "lupa" => "lupa",
             "rerank-api" => "rerank-api",
-            other => bail!("Unknown OKO_RERANKER: {other}. Use jev, lupa or rerank-api."),
+            "clef" => return Self::clef("clef", &lookup),
+            "clef-flash" => return Self::clef("clef-flash", &lookup),
+            "openai" => return Self::openai(&lookup),
+            other => bail!(
+                "Unknown OKO_RERANKER: {other}. Use lupa, jev, clef, clef-flash, openai or rerank-api."
+            ),
         };
         let base = match (lookup("OKO_RERANKER_URL"), name) {
             (Some(url), _) => url,
@@ -300,10 +346,54 @@ impl Backend {
         }))
     }
 
+    /// Cloudflare's `model` (`clef` or `clef-flash`) on Workers AI.
+    fn clef(model: &'static str, lookup: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let url = match lookup("OKO_RERANKER_URL") {
+            Some(url) => url,
+            None => {
+                let account = lookup("CLOUDFLARE_ACCOUNT_ID").with_context(|| {
+                    format!("The {model} ranker needs CLOUDFLARE_ACCOUNT_ID in the environment.")
+                })?;
+                if !account.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    bail!("CLOUDFLARE_ACCOUNT_ID must be letters and digits only.");
+                }
+                format!(
+                    "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/cloudflare/{model}"
+                )
+            }
+        };
+        if lookup("CLOUDFLARE_API_TOKEN").is_none() {
+            bail!("The {model} ranker needs CLOUDFLARE_API_TOKEN in the environment.");
+        }
+        Ok(Self::Decisions(DecisionBackend {
+            api: DecisionApi::Clef,
+            name: model,
+            url,
+            model,
+            key_var: "CLOUDFLARE_API_TOKEN",
+            threshold: threshold_of(lookup)?,
+        }))
+    }
+
+    fn openai(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        if lookup("OPENAI_API_KEY").is_none() {
+            bail!("The openai ranker needs OPENAI_API_KEY in the environment.");
+        }
+        Ok(Self::Decisions(DecisionBackend {
+            api: DecisionApi::OpenAi,
+            name: "openai",
+            url: lookup("OKO_RERANKER_URL").unwrap_or_else(|| OPENAI_DECISIONS_URL.into()),
+            model: OPENAI_DECISIONS_MODEL,
+            key_var: "OPENAI_API_KEY",
+            threshold: threshold_of(lookup)?,
+        }))
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Jev => "jev",
             Self::Api(api) => api.name,
+            Self::Decisions(decisions) => decisions.name,
         }
     }
 
@@ -332,7 +422,15 @@ impl Backend {
                 shown_first: false,
                 connected_weight: 1.0,
             },
-            // rerank-api: untuned, Jev's values.
+            Self::Decisions(decisions) if decisions.name == "clef" => FinalOrder {
+                shown_first: false,
+                connected_weight: 0.7,
+            },
+            Self::Decisions(decisions) if decisions.api == DecisionApi::OpenAi => FinalOrder {
+                shown_first: false,
+                connected_weight: 0.4,
+            },
+            // clef-flash, rerank-api: untuned, Jev's values.
             _ => FinalOrder::JEV,
         }
     }
@@ -457,6 +555,12 @@ fn diagnostic_backend(backend: &Backend) -> Value {
                 "probability"
             });
             value["authenticationConfigured"] = json!(api.api_key.is_some());
+        }
+        Backend::Decisions(api) => {
+            value["endpointOrigin"] = json!(diagnostic_origin(&api.url));
+            value["model"] = json!(api.model);
+            value["threshold"] = json!(api.threshold);
+            value["scores"] = json!("probability");
         }
     }
     value
@@ -1162,6 +1266,22 @@ fn rank_items_with_stats_inner(
         return rank_with_api(question, &items, options, phase, observations, &api)
             .map_err(|error| anyhow::anyhow!("{} ranking failed: {error:#}", api.name));
     }
+    if let Backend::Decisions(decisions) = Backend::from_env()? {
+        diagnostics::event("ranking.policy", || {
+            diagnostic_backend(&Backend::Decisions(decisions.clone()))
+        });
+        if items.is_empty() {
+            diagnostics::event("ranking.skip", || json!({"reason": "empty_candidates"}));
+            return Ok(ItemRanking {
+                method: decisions.name.into(),
+                results: vec![],
+                omitted_count: 0,
+                judged: Vec::new(),
+            });
+        }
+        return rank_with_decisions(question, &items, options, phase, observations, &decisions)
+            .map_err(|error| anyhow::anyhow!("{} ranking failed: {error:#}", decisions.name));
+    }
     diagnostics::event("ranking.policy", || diagnostic_backend(&Backend::Jev));
     let api_key = options
         .api_key
@@ -1343,6 +1463,7 @@ fn rank_with_api(
     let response = send_api(
         &request,
         &api.url,
+        &api.url,
         api.api_key.as_deref(),
         phase,
         observations,
@@ -1388,13 +1509,201 @@ fn rank_with_api(
     })
 }
 
-/// One rerank request, recorded in `observations` the way Jev's
+/// Jev's request (same state, questions and byte budget) for Clef: only the
+/// `model` is added, as the TypeSafe transport adds `jev-latest`.
+pub fn clef_request(jev_request: &Value, model: &str) -> Result<Value> {
+    let mut body = jev_request.clone();
+    body.as_object_mut()
+        .context("Jev request must be an object.")?
+        .insert("model".into(), json!(model));
+    Ok(body)
+}
+
+/// Jev's request mapped onto OpenAI's Decisions API: the same state object as
+/// the user's `input_json`, and each Noul question as a `predicate` with the
+/// same name and instructions, in candidate order.
+pub fn openai_request(jev_request: &Value, model: &str) -> Result<Value> {
+    let questions = jev_request
+        .get("questions")
+        .and_then(Value::as_object)
+        .context("Jev request has no questions.")?;
+    let count = questions.len();
+    let predicates = (1..=count)
+        .map(|n| {
+            let key = format!("candidate_{n}");
+            let instructions = questions
+                .get(&key)
+                .and_then(|question| question.get("instructions"))
+                .and_then(Value::as_str)
+                .with_context(|| format!("Jev request has no instructions for {key}."))?;
+            Ok(json!({"type": "predicate", "name": key, "instructions": instructions}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({
+        "model": model,
+        "input": [{
+            "role": "user",
+            "content": [{"type": "input_json", "data": jev_request["state"]}],
+        }],
+        "questions": predicates,
+    }))
+}
+
+/// Each candidate's probability from an OpenAI Decisions response, by
+/// candidate index, plus how many questions were refused. A refusal scores 0
+/// (not shown as relevant); a missing, repeated or out-of-range answer fails.
+pub fn openai_scores(response: &Value, count: usize) -> Result<(Vec<f64>, usize)> {
+    let answers = response
+        .get("answers")
+        .and_then(Value::as_array)
+        .context("The Decisions API returned no `answers`.")?;
+    let mut scores = vec![None; count];
+    let mut refusals = 0;
+    for answer in answers {
+        let name = answer
+            .get("name")
+            .and_then(Value::as_str)
+            .context("A Decisions answer has no `name`.")?;
+        let index = name
+            .strip_prefix("candidate_")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=count).contains(n))
+            .with_context(|| format!("The Decisions answer {name} names no candidate."))?
+            - 1;
+        let score = match answer.get("type").and_then(Value::as_str) {
+            Some("predicate") => answer
+                .get("probability")
+                .and_then(Value::as_f64)
+                .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+                .with_context(|| {
+                    format!("The Decisions answer {name} has no valid probability.")
+                })?,
+            Some("refusal") => {
+                refusals += 1;
+                0.0
+            }
+            other => bail!("The Decisions answer {name} has unexpected type {other:?}."),
+        };
+        if scores[index].replace(score).is_some() {
+            bail!("The Decisions answer {name} appears twice.");
+        }
+    }
+    let scores = scores
+        .into_iter()
+        .enumerate()
+        .map(|(index, score)| {
+            score.with_context(|| {
+                format!("The Decisions API did not answer candidate_{}.", index + 1)
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((scores, refusals))
+}
+
+fn rank_with_decisions(
+    question: &str,
+    items: &[RankItem],
+    options: &RankOptions,
+    phase: &str,
+    observations: &mut Vec<RankCallStats>,
+    backend: &DecisionBackend,
+) -> Result<ItemRanking> {
+    // Jev's own request: the candidates it keeps are the ones judged here.
+    let (jev_request, candidates) = prepare_request_with_intent(question, items, options.intent)?;
+    let key =
+        env_value(backend.key_var).with_context(|| format!("{} is not set.", backend.key_var))?;
+    let mut ranking = match backend.api {
+        DecisionApi::Clef => {
+            let body = clef_request(&jev_request, backend.model)?;
+            let response = send_api(
+                &body,
+                &backend.url,
+                backend.name,
+                Some(&key),
+                phase,
+                observations,
+                options.timeout,
+            )?;
+            // The Cloudflare REST API wraps a model's output in `result`.
+            let response = match response.get("result") {
+                Some(result) if result.get("answers").is_some() => result.clone(),
+                _ => response,
+            };
+            if let Some(call) = observations.last_mut() {
+                call.usage = token_usage(&response);
+            }
+            rank_response(&candidates, &response, options.limit, items.len())?
+        }
+        DecisionApi::OpenAi => {
+            let body = openai_request(&jev_request, backend.model)?;
+            let response = send_api(
+                &body,
+                &backend.url,
+                backend.name,
+                Some(&key),
+                phase,
+                observations,
+                options.timeout,
+            )?;
+            let (scores, refusals) = openai_scores(&response, candidates.len())?;
+            if refusals > 0
+                && let Some(call) = observations.last_mut()
+            {
+                // Still a success; the count is how a benchmark sees refusals.
+                call.error_class = Some(format!("refusals:{refusals}"));
+            }
+            let answers: Map<String, Value> = scores
+                .iter()
+                .enumerate()
+                .map(|(index, score)| {
+                    (
+                        format!("candidate_{}", index + 1),
+                        json!({"type": "noul", "noul": score}),
+                    )
+                })
+                .collect();
+            rank_response(
+                &candidates,
+                &json!({"answers": answers}),
+                options.limit,
+                items.len(),
+            )?
+        }
+    };
+    ranking.method = backend.name.into();
+    if backend.threshold != RELEVANCE_THRESHOLD {
+        // rank_response keeps Jev's 0.5; re-filter from every judged score.
+        let kept: HashSet<String> = ranking
+            .judged
+            .iter()
+            .filter(|(_, score)| *score > backend.threshold)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let by_id: std::collections::HashMap<&str, &RankItem> = candidates
+            .iter()
+            .map(|item| (item.id.as_str(), item))
+            .collect();
+        ranking.results = ranking
+            .judged
+            .iter()
+            .filter(|(id, _)| kept.contains(id))
+            .take(options.limit)
+            .map(|(id, score)| ranked(by_id[id.as_str()], *score))
+            .collect();
+    }
+    Ok(ranking)
+}
+
+/// One rerank or decision request, recorded in `observations` the way Jev's
 /// calls are (so a slow or unreachable server falls back to keyword order
 /// where Jev's would), with any `usage` the response reports. Not added to the
 /// Jev log: `oko stats` reports Jev usage only. TypeSafe is never contacted.
+/// `shown` names the server in errors; when it is not the URL (a URL that
+/// holds an account id), the URL is also kept out of transport errors.
 fn send_api(
     request: &Value,
     url: &str,
+    shown: &str,
     api_key: Option<&str>,
     phase: &str,
     observations: &mut Vec<RankCallStats>,
@@ -1402,7 +1711,7 @@ fn send_api(
 ) -> Result<Value> {
     let _span = diagnostics::span("ranking.transport", || {
         json!({
-            "provider": "rerank_api", "phase": phase,
+            "provider": "rerank_or_decision_api", "phase": phase,
             "endpointOrigin": diagnostic_origin(url),
             "timeoutMs": timeout.as_millis(),
         })
@@ -1415,7 +1724,7 @@ fn send_api(
         })
     });
     let before = observations.len();
-    let result = send_api_inner(request, url, api_key, phase, observations, timeout);
+    let result = send_api_inner(request, url, shown, api_key, phase, observations, timeout);
     diagnostics::event("ranking.transport_outcome", || {
         diagnostic_transport_outcome(&result, &observations[before..])
     });
@@ -1425,6 +1734,7 @@ fn send_api(
 fn send_api_inner(
     request: &Value,
     url: &str,
+    shown: &str,
     api_key: Option<&str>,
     phase: &str,
     observations: &mut Vec<RankCallStats>,
@@ -1477,7 +1787,12 @@ fn send_api_inner(
                     "transport"
                 },
             );
-            return Err(error).with_context(|| format!("Rerank request to {url} failed"));
+            let error = if shown == url {
+                error
+            } else {
+                error.without_url()
+            };
+            return Err(error).with_context(|| format!("Rerank request to {shown} failed"));
         }
     };
     let status = response.status();
@@ -1494,6 +1809,11 @@ fn send_api_inner(
                     "response_read"
                 },
             );
+            let error = if shown == url {
+                error
+            } else {
+                error.without_url()
+            };
             return Err(error).context("Could not read the rerank response");
         }
     };
@@ -1511,7 +1831,7 @@ fn send_api_inner(
             bytes.len(),
             "http_status",
         );
-        bail!("The reranker at {url} returned HTTP {}.", status.as_u16());
+        bail!("The reranker at {shown} returned HTTP {}.", status.as_u16());
     }
     let value: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,

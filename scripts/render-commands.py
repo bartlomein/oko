@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = [
     ('setup', 'Connect Oko to a coding tool in a project', 'mcp.md#set-up-a-project'),
     ('lupa', 'Install, start or stop Lupa, the local ranking model', 'lupa.md'),
-    ('ranker', 'Show or switch the model that ranks results: Lupa or Jev', 'lupa.md#lupa-or-jev'),
+    ('ranker', 'Show or switch the model that ranks results: Lupa, Jev, Clef or OpenAI', 'configuration.md#ranking-model'),
     ('upgrade', 'Install the latest Oko release', 'installation.md'),
     ('auth', 'Save or remove a TypeSafe key (only for the Jev ranker)', 'configuration.md'),
     ('stats', 'What Jev ranking has cost you', 'configuration.md'),
