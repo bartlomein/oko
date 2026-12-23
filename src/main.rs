@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{env, fs::File, io::Read, path::Path, time::Instant};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko lupa install|start|stop|status|idle [MINUTES|never]\n       oko ranker [lupa|jev|clef|clef-2|clef-flash|openai]\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nEach command explains itself: oko setup --help, oko lupa --help, and so on.\nLupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.\noko ranker jev uses TypeSafe's hosted Jev instead, which needs a key: oko auth login, TYPESAFE_API_KEY or .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko lupa install|start|stop|status|idle [MINUTES|never]\n       oko ranker [lupa|jev|clef|clef-2|clef-flash|openai|gemini]\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nEach command explains itself: oko setup --help, oko lupa --help, and so on.\nLupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.\noko ranker jev uses TypeSafe's hosted Jev instead, which needs a key: oko auth login, TYPESAFE_API_KEY or .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
 
 #[derive(Debug, PartialEq)]
 struct Arguments {
@@ -139,7 +139,7 @@ pub(crate) fn api_key(cwd: &Path) -> Result<Option<String>> {
     auth::api_key(cwd)
 }
 
-const RANKER_USAGE: &str = "Usage: oko ranker          Show which model ranks your search results\n       oko ranker lupa     Use Lupa: free, runs on this computer\n       oko ranker jev      Use Jev: TypeSafe's hosted model, needs a key\n       oko ranker clef     Use Clef: Cloudflare's hosted model (clef-2: the newer one, clef-flash: the smaller one)\n       oko ranker openai   Use OpenAI's Decisions API\n\nThe choice is saved once and applies to every project. OKO_RERANKER in the environment wins over it.";
+const RANKER_USAGE: &str = "Usage: oko ranker          Show which model ranks your search results\n       oko ranker lupa     Use Lupa: free, runs on this computer\n       oko ranker jev      Use Jev: TypeSafe's hosted model, needs a key\n       oko ranker clef     Use Clef: Cloudflare's hosted model (clef-2: the newer one, clef-flash: the smaller one)\n       oko ranker openai   Use OpenAI's Decisions API\n       oko ranker gemini   Use Google's Gemini Decision 2\n\nThe choice is saved once and applies to every project. OKO_RERANKER in the environment wins over it.";
 
 /// `oko ranker [NAME]`: show or save which model ranks the results.
 fn ranker(args: &[String], cwd: &Path) -> Result<()> {
@@ -172,6 +172,7 @@ fn ranker(args: &[String], cwd: &Path) -> Result<()> {
                     "clef" => "Clef",
                     "clef-2" => "Clef 2",
                     "clef-flash" => "Clef-Flash",
+                    "gemini" => "Gemini",
                     _ => "OpenAI",
                 }
             );
@@ -191,6 +192,7 @@ fn ranker(args: &[String], cwd: &Path) -> Result<()> {
                     &["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
                 }
                 "openai" => &["OPENAI_API_KEY"],
+                "gemini" => &["GEMINI_API_KEY"],
                 _ => &[],
             };
             if !keys.is_empty() {

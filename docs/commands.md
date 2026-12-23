@@ -9,7 +9,7 @@ Every Oko command, with the help text the tool itself prints. This page is gener
 | --- | --- | --- |
 | [`oko setup`](#oko-setup) | Connect Oko to a coding tool in a project | [mcp](mcp.md#set-up-a-project) |
 | [`oko lupa`](#oko-lupa) | Install, start or stop Lupa, the local ranking model | [lupa](lupa.md) |
-| [`oko ranker`](#oko-ranker) | Show or switch the model that ranks results: Lupa, Jev, Clef or OpenAI | [configuration](configuration.md#ranking-model) |
+| [`oko ranker`](#oko-ranker) | Show or switch the model that ranks results: Lupa, Jev, Clef, OpenAI or Gemini | [configuration](configuration.md#ranking-model) |
 | [`oko upgrade`](#oko-upgrade) | Install the latest Oko release | [installation](installation.md) |
 | [`oko auth`](#oko-auth) | Save or remove a TypeSafe key (only for the Jev ranker) | [configuration](configuration.md) |
 | [`oko stats`](#oko-stats) | What Jev ranking has cost you | [configuration](configuration.md) |
@@ -26,7 +26,7 @@ Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTOR
        oko mcp [--root DIRECTORY] [--no-jev]
        oko auth login|status|logout
        oko lupa install|start|stop|status|idle [MINUTES|never]
-       oko ranker [lupa|jev|clef|clef-2|clef-flash|openai]
+       oko ranker [lupa|jev|clef|clef-2|clef-flash|openai|gemini]
        oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] "question"
        oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] "question"
        oko stats [--days N] [--json]
@@ -90,6 +90,7 @@ Usage: oko ranker          Show which model ranks your search results
        oko ranker jev      Use Jev: TypeSafe's hosted model, needs a key
        oko ranker clef     Use Clef: Cloudflare's hosted model (clef-2: the newer one, clef-flash: the smaller one)
        oko ranker openai   Use OpenAI's Decisions API
+       oko ranker gemini   Use Google's Gemini Decision 2
 
 The choice is saved once and applies to every project. OKO_RERANKER in the environment wins over it.
 ```

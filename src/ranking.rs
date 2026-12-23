@@ -155,7 +155,15 @@ impl RankingIntent {
 pub const DEFAULT_RERANKER: &str = "lupa";
 /// The rankers `oko ranker` can save. `rerank-api` also needs a URL, so it is
 /// chosen in the environment only.
-pub const SAVED_RANKERS: [&str; 6] = ["lupa", "jev", "clef", "clef-2", "clef-flash", "openai"];
+pub const SAVED_RANKERS: [&str; 7] = [
+    "lupa",
+    "jev",
+    "clef",
+    "clef-2",
+    "clef-flash",
+    "openai",
+    "gemini",
+];
 /// Where `oko` looks for Lupa when `OKO_RERANKER=lupa` and no URL is given:
 /// the local server in the Lupa repository (`scripts/serve.py`).
 pub const LUPA_DEFAULT_URL: &str = "http://127.0.0.1:8732";
@@ -249,8 +257,10 @@ pub fn setting(name: &str) -> Option<String> {
 ///   `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
 /// - `openai`: OpenAI's Decisions API with `OPENAI_API_KEY`; each candidate is
 ///   a `predicate` question and its probability is the relevance.
+/// - `gemini`: Google's Decisions API with `GEMINI_API_KEY`; Jev's questions
+///   unchanged, with the state sent as JSON text.
 ///
-/// Neither reads a TypeSafe setting. `OKO_RERANKER_THRESHOLD` applies to both
+/// None reads a TypeSafe setting. `OKO_RERANKER_THRESHOLD` applies to each
 /// and `OKO_RERANKER_URL` replaces the endpoint (for tests and gateways).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Backend {
@@ -266,15 +276,19 @@ pub enum DecisionApi {
     Clef,
     /// OpenAI `/v1/decisions`: the state as `input_json`, predicate questions.
     OpenAi,
+    /// Google `/v1beta/decisions`: the state as JSON text, Jev's questions.
+    Gemini,
 }
 
 pub const OPENAI_DECISIONS_URL: &str = "https://api.openai.com/v1/decisions";
 pub const OPENAI_DECISIONS_MODEL: &str = "gpt-6-luna";
+pub const GEMINI_DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+pub const GEMINI_DECISIONS_MODEL: &str = "gemini-decision-2";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionBackend {
     pub api: DecisionApi,
-    /// `clef`, `clef-2`, `clef-flash` or `openai`: reported as the ranking method.
+    /// `clef`, `clef-2`, `clef-flash`, `openai` or `gemini`: reported as the ranking method.
     pub name: &'static str,
     pub url: String,
     /// Sent as `model`.
@@ -315,8 +329,9 @@ impl Backend {
             "clef-2" => return Self::clef("clef-2", &lookup),
             "clef-flash" => return Self::clef("clef-flash", &lookup),
             "openai" => return Self::openai(&lookup),
+            "gemini" => return Self::gemini(&lookup),
             other => bail!(
-                "Unknown OKO_RERANKER: {other}. Use lupa, jev, clef, clef-2, clef-flash, openai or rerank-api."
+                "Unknown OKO_RERANKER: {other}. Use lupa, jev, clef, clef-2, clef-flash, openai, gemini or rerank-api."
             ),
         };
         let base = match (lookup("OKO_RERANKER_URL"), name) {
@@ -372,6 +387,20 @@ impl Backend {
             url,
             model,
             key_var: "CLOUDFLARE_API_TOKEN",
+            threshold: threshold_of(lookup)?,
+        }))
+    }
+
+    fn gemini(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        if lookup("GEMINI_API_KEY").is_none() {
+            bail!("The gemini ranker needs GEMINI_API_KEY in the environment.");
+        }
+        Ok(Self::Decisions(DecisionBackend {
+            api: DecisionApi::Gemini,
+            name: "gemini",
+            url: lookup("OKO_RERANKER_URL").unwrap_or_else(|| GEMINI_DECISIONS_URL.into()),
+            model: GEMINI_DECISIONS_MODEL,
+            key_var: "GEMINI_API_KEY",
             threshold: threshold_of(lookup)?,
         }))
     }
@@ -435,7 +464,7 @@ impl Backend {
                 shown_first: false,
                 connected_weight: 0.4,
             },
-            // clef-flash, rerank-api: untuned, Jev's values.
+            // clef-flash, gemini, rerank-api: untuned, Jev's values.
             _ => FinalOrder::JEV,
         }
     }
@@ -1146,10 +1175,23 @@ fn numeric(object: &Map<String, Value>, names: &[&str]) -> Option<u64> {
 fn token_usage(value: &Value) -> Option<TokenUsage> {
     let usage = value.get("usage")?.as_object()?;
     let result = TokenUsage {
-        input_tokens: numeric(usage, &["input_tokens", "inputTokens", "prompt_tokens"]),
+        input_tokens: numeric(
+            usage,
+            &[
+                "input_tokens",
+                "inputTokens",
+                "prompt_tokens",
+                "total_input_tokens",
+            ],
+        ),
         output_tokens: numeric(
             usage,
-            &["output_tokens", "outputTokens", "completion_tokens"],
+            &[
+                "output_tokens",
+                "outputTokens",
+                "completion_tokens",
+                "total_output_tokens",
+            ],
         ),
         cache_read_tokens: numeric(
             usage,
@@ -1469,7 +1511,7 @@ fn rank_with_api(
         &request,
         &api.url,
         &api.url,
-        api.api_key.as_deref(),
+        api.api_key.as_deref().map(ApiKey::Bearer),
         phase,
         observations,
         options.timeout,
@@ -1522,6 +1564,18 @@ pub fn clef_request(jev_request: &Value, model: &str) -> Result<Value> {
         .context("Jev request must be an object.")?
         .insert("model".into(), json!(model));
     Ok(body)
+}
+
+/// Jev's request for Google's Decisions API: the same questions, and the state
+/// as JSON text, because an object there would be read as content blocks.
+pub fn gemini_request(jev_request: &Value, model: &str) -> Result<Value> {
+    Ok(json!({
+        "model": model,
+        "input": serde_json::to_string(&jev_request["state"])?,
+        "questions": jev_request
+            .get("questions")
+            .context("Jev request has no questions.")?,
+    }))
 }
 
 /// Jev's request mapped onto OpenAI's Decisions API: the same state object as
@@ -1624,7 +1678,7 @@ fn rank_with_decisions(
                 &body,
                 &backend.url,
                 backend.name,
-                Some(&key),
+                Some(ApiKey::Bearer(&key)),
                 phase,
                 observations,
                 options.timeout,
@@ -1639,13 +1693,26 @@ fn rank_with_decisions(
             }
             rank_response(&candidates, &response, options.limit, items.len())?
         }
+        DecisionApi::Gemini => {
+            let body = gemini_request(&jev_request, backend.model)?;
+            let response = send_api(
+                &body,
+                &backend.url,
+                backend.name,
+                Some(ApiKey::Google(&key)),
+                phase,
+                observations,
+                options.timeout,
+            )?;
+            rank_response(&candidates, &response, options.limit, items.len())?
+        }
         DecisionApi::OpenAi => {
             let body = openai_request(&jev_request, backend.model)?;
             let response = send_api(
                 &body,
                 &backend.url,
                 backend.name,
-                Some(&key),
+                Some(ApiKey::Bearer(&key)),
                 phase,
                 observations,
                 options.timeout,
@@ -1699,6 +1766,14 @@ fn rank_with_decisions(
     Ok(ranking)
 }
 
+/// How a server takes its key. No `Debug`, so a key is never printed.
+#[derive(Clone, Copy)]
+enum ApiKey<'a> {
+    Bearer(&'a str),
+    /// Google's `x-goog-api-key` header; it reads a bearer token as OAuth.
+    Google(&'a str),
+}
+
 /// One rerank or decision request, recorded in `observations` the way Jev's
 /// calls are (so a slow or unreachable server falls back to keyword order
 /// where Jev's would), with any `usage` the response reports. Not added to the
@@ -1709,7 +1784,7 @@ fn send_api(
     request: &Value,
     url: &str,
     shown: &str,
-    api_key: Option<&str>,
+    api_key: Option<ApiKey>,
     phase: &str,
     observations: &mut Vec<RankCallStats>,
     timeout: Duration,
@@ -1740,7 +1815,7 @@ fn send_api_inner(
     request: &Value,
     url: &str,
     shown: &str,
-    api_key: Option<&str>,
+    api_key: Option<ApiKey>,
     phase: &str,
     observations: &mut Vec<RankCallStats>,
     timeout: Duration,
@@ -1776,9 +1851,11 @@ fn send_api_inner(
         .header(reqwest::header::ACCEPT, "application/json")
         .header("x-oko-phase", phase)
         .json(request);
-    if let Some(key) = api_key {
-        call = call.bearer_auth(key);
-    }
+    call = match api_key {
+        Some(ApiKey::Bearer(key)) => call.bearer_auth(key),
+        Some(ApiKey::Google(key)) => call.header("x-goog-api-key", key),
+        None => call,
+    };
     let response = match call.send() {
         Ok(response) => response,
         Err(error) => {

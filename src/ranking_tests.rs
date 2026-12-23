@@ -1040,6 +1040,7 @@ fn clef_and_openai_are_chosen_by_name_without_typesafe() {
         ],
         [[("OKO_RERANKER", "clef-pro")].as_slice(), &cf].concat(),
         vec![("OKO_RERANKER", "openai")],
+        vec![("OKO_RERANKER", "gemini"), ("OPENAI_API_KEY", "k")],
     ] {
         assert!(with(&bad).is_err(), "{bad:?}");
     }
@@ -1066,6 +1067,11 @@ fn decision_requests_carry_jevs_state_and_questions() {
     assert_eq!(clef["model"], "clef-flash");
     assert_eq!(clef["state"], jev["state"]);
     assert_eq!(clef["questions"], jev["questions"]);
+    let gemini = super::gemini_request(&jev, "gemini-decision-2").unwrap();
+    assert_eq!(gemini["model"], "gemini-decision-2");
+    let sent: serde_json::Value = serde_json::from_str(gemini["input"].as_str().unwrap()).unwrap();
+    assert_eq!(sent, jev["state"]);
+    assert_eq!(gemini["questions"], jev["questions"]);
     let openai = super::openai_request(&jev, "gpt-6-luna").unwrap();
     assert_eq!(openai["model"], "gpt-6-luna");
     assert_eq!(openai["input"][0]["role"], "user");
@@ -1107,4 +1113,53 @@ fn a_decisions_response_must_answer_every_candidate_once() {
     ] {
         assert!(super::openai_scores(&bad, 2).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn gemini_gets_its_own_key_header_and_its_token_count_is_read() {
+    use serde_json::json;
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1beta/decisions", server.local_addr().unwrap());
+    let seen = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        while !String::from_utf8_lossy(&request).contains("end-of-request") {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0, "the request ended early");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let body = json!({
+            "answers": {"candidate_1": {"type": "noul", "noul": 0.997, "confidence": 0.99}},
+            "usage": {"total_input_tokens": 100, "total_output_tokens": 0, "total_tokens": 100},
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        String::from_utf8_lossy(&request).to_lowercase()
+    });
+    let mut calls = Vec::new();
+    super::send_api(
+        &json!({"input": "end-of-request"}),
+        &url,
+        "gemini",
+        Some(super::ApiKey::Google("test-key")),
+        "normal",
+        &mut calls,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let request = seen.join().unwrap();
+    assert!(request.contains("x-goog-api-key: test-key"));
+    assert!(!request.contains("authorization:"));
+    let usage = calls[0].usage.as_ref().unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(100), Some(0))
+    );
 }

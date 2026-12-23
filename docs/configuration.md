@@ -13,6 +13,7 @@ oko ranker       # Show which model ranks your results
 oko ranker jev   # Use TypeSafe's hosted Jev (needs a key, below)
 oko ranker clef  # Use Cloudflare's hosted Clef (or clef-2, the newer one, or clef-flash, the smaller one)
 oko ranker openai # Use OpenAI's Decisions API
+oko ranker gemini # Use Google's Gemini Decision 2
 oko ranker lupa  # Back to Lupa
 ```
 
@@ -21,15 +22,16 @@ the folder it is saved in. `OKO_RERANKER=jev` (or any other name
 above) in the environment wins over the saved choice. `OKO_RERANKER=rerank-api` with `OKO_RERANKER_URL`
 points Oko at any server that speaks the Cohere/Jina rerank API.
 
-Clef and OpenAI read their keys from the environment, and Oko does not save
+Clef, OpenAI and Gemini read their keys from the environment, and Oko does not save
 them. Set them where your coding agent starts, not only in one terminal:
 
 | Ranker | Needs |
 |---|---|
 | `clef`, `clef-2`, `clef-flash` | `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (a token that may run Workers AI) |
 | `openai` | `OPENAI_API_KEY` |
+| `gemini` | `GEMINI_API_KEY` (a Google AI Studio key) |
 
-Both are paid services billed by their provider. `oko stats` counts Jev only.
+All are paid services billed by their provider. `oko stats` counts Jev only.
 
 ## Configuration
 
