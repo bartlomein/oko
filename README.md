@@ -127,7 +127,6 @@ files still need the agent's own exploring.
 ```sh
 oko ask "where is authentication handled?"
 oko ask "how are retries handled?" --json
-oko stats                     # what Jev ranking has cost you
 ```
 
 More in [search options](docs/search.md).
@@ -144,7 +143,6 @@ More in [search options](docs/search.md).
 | `oko rank --input items.json "question"` | Rank documents of your own |
 | `oko upgrade` | Install the latest Oko release |
 | `oko auth login` · `status` · `logout` | Save or remove a TypeSafe key (only for the Jev ranker) |
-| `oko stats` | What Jev ranking has cost you |
 
 Every command and its options: [Commands](docs/commands.md), or `oko --help`.
 
