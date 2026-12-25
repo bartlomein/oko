@@ -741,3 +741,41 @@ fn clef_and_openai_rank_with_their_own_keys_and_request_shapes() {
         assert_eq!(said["results"][0]["score"], 0.9);
     }
 }
+
+/// A first search before `oko lupa install` answers in keyword order.
+#[test]
+fn ask_answers_in_keyword_order_until_lupa_is_installed() {
+    // A Lupa already serving this computer would rank the search.
+    if std::net::TcpStream::connect(("127.0.0.1", oko::lupa::PORT)).is_ok() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("archive.rs"),
+        "pub fn verify_archive_checksum() {}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_oko"))
+        .args(["ask", "where is the archive checksum verified?"])
+        .current_dir(&project)
+        .env("OKO_CONFIG_DIR", temp.path().join("config"))
+        .env("OKO_LUPA_HOME", temp.path().join("no-lupa-here"))
+        .env("OKO_NO_CACHE", "1")
+        .env("OKO_NO_UPDATE_CHECK", "1")
+        .env_remove("OKO_RERANKER")
+        .env_remove("OKO_RERANKER_URL")
+        .env_remove("OKO_LUPA_AUTOSTART")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let answer = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("oko lupa install"), "{said}");
+    assert!(
+        answer.contains("lexical-only (Lupa is not running)"),
+        "{answer}"
+    );
+    assert!(answer.contains("archive.rs:1"), "{answer}");
+}

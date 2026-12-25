@@ -301,6 +301,34 @@ fn the_latest_release_needs_no_upgrade() {
     assert_eq!(fs::read_link(&world.link).unwrap(), world.old_target);
 }
 
+/// After `brew upgrade oko`: the command is current, setup's copy is not.
+#[test]
+fn an_older_setup_copy_is_replaced_by_the_latest_oko_running() {
+    let world = world();
+    script(&world.stable.join("oko"), "echo 'oko 0.0.1'");
+    // The replaced copy is the real Oko, so give it no project to set up.
+    fs::remove_file(world.stable.join("projects.json")).unwrap();
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let latest = HashMap::from([(
+        "/latest".to_owned(),
+        serde_json::json!({"tag_name": tag})
+            .to_string()
+            .into_bytes(),
+    )]);
+    let output = upgrade(&world, &serve(latest));
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        said.contains("Updated the copy every project uses"),
+        "{said}"
+    );
+    assert!(
+        fs::read(world.stable.join("oko")).unwrap() == fs::read(executable()).unwrap(),
+        "setup's copy is this Oko"
+    );
+    assert_eq!(fs::read_link(&world.link).unwrap(), world.old_target);
+}
+
 fn session_start(state: &Path, extra: &[(&str, &str)]) -> serde_json::Value {
     let mut command = Command::new(executable());
     command

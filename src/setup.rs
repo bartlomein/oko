@@ -303,7 +303,7 @@ fn executable_name(name: &str) -> String {
         name.into()
     }
 }
-fn ripgrep(exe: &Path) -> Result<PathBuf> {
+pub(crate) fn ripgrep(exe: &Path) -> Result<PathBuf> {
     let name = executable_name("rg");
     let path_env = env::var_os("PATH").unwrap_or_default();
     let candidates = env::var_os("OKO_RIPGREP")

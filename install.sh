@@ -103,7 +103,7 @@ main() {
             printf "\nRun this in your terminal, and add it to your shell configuration:\nexport PATH='%s':\"\$PATH\"\n" "$quoted"
             ;;
     esac
-    printf '\nNext, run inside your project: oko setup\nFor terminal search or other clients, save your key with: oko auth login\n'
+    printf '\nNext, run inside your project: oko setup\nIt offers to download Lupa, the model that ranks results (free, no key needed).\n'
 }
 
 main "$@"

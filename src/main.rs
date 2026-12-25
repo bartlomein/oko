@@ -219,14 +219,14 @@ fn ranker(args: &[String], cwd: &Path) -> Result<()> {
 }
 
 /// Before a search typed in a terminal: Lupa's server, started and waited for
-/// when Oko looks after it. A search goes on without it, in keyword order,
-/// and says why.
-fn start_lupa() {
+/// when Oko looks after it. False when it cannot rank this search, which then
+/// goes on in keyword order; this says why.
+fn start_lupa() -> bool {
     if !oko::lupa::managed() || !oko::lupa::autostarts() {
-        return;
+        return true;
     }
     match oko::lupa::ensure(std::time::Duration::from_secs(90)) {
-        Ok(oko::lupa::State::Running | oko::lupa::State::Started) => {}
+        Ok(oko::lupa::State::Running | oko::lupa::State::Started) => return true,
         Ok(oko::lupa::State::Starting) => {
             eprintln!("Notice: Lupa is still starting, so this search is in keyword order.");
         }
@@ -239,6 +239,7 @@ fn start_lupa() {
             );
         }
     }
+    false
 }
 
 /// What `api_key` returns when the chosen reranker is not Jev.
@@ -1129,10 +1130,16 @@ fn run() -> Result<()> {
     if args.first().is_some_and(|arg| arg == "stats") {
         return oko::jev_log::run(&args[1..]);
     }
-    let parsed = parse_arguments(&args).map_err(|error| anyhow::anyhow!("{error}\n\n{USAGE}"))?;
-    if !parsed.offline {
-        start_lupa();
-    }
+    let mut parsed =
+        parse_arguments(&args).map_err(|error| anyhow::anyhow!("{error}\n\n{USAGE}"))?;
+    // Deep mode asks Jev, whatever ranks ordinary searches.
+    let without_lupa = !parsed.offline && !parsed.deep && !start_lupa();
+    parsed.offline |= without_lupa;
+    let offline_reason = if without_lupa {
+        "Lupa is not running"
+    } else {
+        "--no-jev"
+    };
     let key = if parsed.offline { None } else { api_key(&cwd)? };
     if let Some(input) = parsed.input {
         let items = read_items(&cwd.join(input))?;
@@ -1163,9 +1170,9 @@ fn run() -> Result<()> {
             println!(
                 "Ranking: {}\nQuestion: {}\n",
                 if ranking.method == "input" {
-                    "input-order (--no-jev)"
+                    format!("input-order ({offline_reason})")
                 } else {
-                    ranking.method.as_str()
+                    ranking.method.clone()
                 },
                 parsed.question
             );
@@ -1298,8 +1305,13 @@ fn run() -> Result<()> {
             )?;
             (results, Some(serde_json::to_value(stats)?))
         };
-        let notice = "Lexical-only ranking requested via --no-jev.";
-        if parsed.offline {
+        let notice = if without_lupa {
+            "Lupa is not running, so results are in keyword order."
+        } else {
+            "Lexical-only ranking requested via --no-jev."
+        };
+        // Without Lupa, `start_lupa` has already said so.
+        if parsed.offline && !without_lupa {
             eprintln!("Notice: {notice}");
         }
         if parsed.json {
@@ -1323,9 +1335,11 @@ fn run() -> Result<()> {
             println!(
                 "Ranking: {}\nQuestion: {}\n",
                 if parsed.offline {
-                    "lexical-only (--no-jev)"
+                    format!("lexical-only ({offline_reason})")
                 } else {
-                    oko::ranking::Backend::from_env().map_or("jev", |backend| backend.name())
+                    oko::ranking::Backend::from_env()
+                        .map_or("jev", |backend| backend.name())
+                        .to_owned()
                 },
                 parsed.question
             );

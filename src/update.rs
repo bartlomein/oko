@@ -332,7 +332,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let show = |(a, b, c): Version| format!("{a}.{b}.{c}");
     if latest <= current {
         println!("Oko {} is the latest release.", show(current));
-        return Ok(());
+        return refresh_setup_copy(&install, current);
     }
     let target =
         target().context("Oko releases are built for macOS and Linux (x64 and ARM64) only")?;
@@ -378,6 +378,36 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     refresh_projects(&install, &setup_copy, latest)?;
     finish(latest)
+}
+
+/// Homebrew and the install script replace only the `oko` command. When this
+/// Oko is newer than setup's copy, it becomes the copy every project uses.
+fn refresh_setup_copy(install: &Path, current: Version) -> Result<()> {
+    let setup_copy = install.join("oko");
+    let this = env::current_exe()?.canonicalize()?;
+    let copied = Command::new(&setup_copy)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|output| {
+            version(
+                String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .strip_prefix("oko ")?,
+            )
+        });
+    if copied.is_none_or(|copied| copied >= current) {
+        return Ok(());
+    }
+    let rg = crate::setup::ripgrep(&this)?;
+    crate::setup::atomic(&setup_copy, &fs::read(&this)?, true)?;
+    crate::setup::atomic(&install.join("rg"), &fs::read(rg)?, true)?;
+    println!(
+        "Updated the copy every project uses: {}",
+        home_relative(&setup_copy)
+    );
+    refresh_projects(install, &setup_copy, current)?;
+    finish(current)
 }
 
 /// Reruns the new version's setup on every project the copy serves, so new

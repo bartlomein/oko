@@ -1418,6 +1418,8 @@ pub(crate) fn workspace_paths(cwd: &Path) -> Result<Vec<String>> {
     let rg = std::env::var_os("OKO_RIPGREP").unwrap_or_else(|| {
         std::env::current_exe()
             .ok()
+            // The installer puts a symlink on PATH; rg sits beside its target.
+            .map(|exe| exe.canonicalize().unwrap_or(exe))
             .and_then(|exe| {
                 exe.parent()
                     .map(|dir| dir.join(if cfg!(windows) { "rg.exe" } else { "rg" }))

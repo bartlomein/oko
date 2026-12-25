@@ -192,7 +192,8 @@ shutil.copyfile(p,args[args.index('--output')+1])
         project.mkdir()
         (project / "example.rs").write_text("pub fn verify_archive_checksum() {}\n")
         result = subprocess.run([str(self.bin / "oko"), "ask", "archive checksum", "--no-jev"],
-                                cwd=project, env={**self.env, "OKO_NO_CACHE": "1"},
+                                # No rg on PATH: the bundled one must be found through the symlink.
+                                cwd=project, env={**self.env, "OKO_NO_CACHE": "1", "PATH": ""},
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("example.rs", result.stdout)
