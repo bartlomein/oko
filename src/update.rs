@@ -435,7 +435,10 @@ fn refresh_projects(install: &Path, setup_copy: &Path, latest: Version) -> Resul
         }
         return Ok(());
     }
-    if cfg!(target_os = "macos") && present.iter().any(|project| !project.offline) {
+    if cfg!(target_os = "macos")
+        && crate::setup::may_read_key()
+        && present.iter().any(|project| !project.offline)
+    {
         println!(
             "macOS may ask once to let the new Oko read your TypeSafe key: choose Always Allow."
         );

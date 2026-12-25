@@ -541,6 +541,34 @@ fn download_uv(name: &str) -> Result<Vec<u8>> {
         .to_vec())
 }
 
+/// [`step`] for a long command run without its own output: a dot every few
+/// seconds shows it is alive.
+fn quiet_step(command: &mut Command, what: &str) -> Result<()> {
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Cannot run the step: {what}"))?;
+    let started = Instant::now();
+    let mut dots = 0;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed().as_secs() / 3 > dots {
+            dots += 1;
+            print!(".");
+            let _ = std::io::stdout().flush();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if dots > 0 {
+        println!();
+    }
+    if !status.success() {
+        bail!("Lupa's install stopped at: {what}.");
+    }
+    Ok(())
+}
+
 fn step(command: &mut Command, what: &str) -> Result<()> {
     let status = command
         .status()
@@ -561,17 +589,19 @@ pub fn install() -> Result<Option<String>> {
     let requirements = home.join("requirements.txt");
     fs::write(&requirements, REQUIREMENTS)?;
     let venv = home.join("venv");
-    println!("1/3 Python environment");
+    println!("1/3 Python and PyTorch, which run the model (the longest step)");
     let uv = Uv::find(&home)?;
     if !python(&home).exists() {
         step(
-            uv.command().args(["venv", "--python", "3.12"]).arg(&venv),
+            uv.command()
+                .args(["venv", "--quiet", "--python", "3.12"])
+                .arg(&venv),
             "creating the Python environment with uv",
         )?;
     }
-    step(
+    quiet_step(
         uv.command()
-            .args(["pip", "install", "--python"])
+            .args(["pip", "install", "--quiet", "--python"])
             .arg(python(&home))
             .arg("-r")
             .arg(&requirements),
@@ -599,7 +629,7 @@ pub fn install() -> Result<Option<String>> {
             "oko": env!("CARGO_PKG_VERSION"),
         }))?,
     )?;
-    println!("3/3 Starting Lupa");
+    println!("3/3 Starting Lupa (the first time can take up to a minute)");
     match ensure(START_PATIENCE)? {
         State::Running | State::Started => {
             let health = health();

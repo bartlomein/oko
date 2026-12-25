@@ -236,7 +236,8 @@ hook described above, so a code question is answered before the agent's first
 turn. In Codex, the first session after setup shows **Hooks need review**:
 choose **Trust all and continue** (or use `/hooks` later); Codex asks once per
 project. For OpenCode, setup writes `.opencode/plugins/oko-prefetch.js` and adds
-it to `.gitignore`. Claude Code needs version 2.1.284 or later for the hook to
+it to `.gitignore`. Codex needs 0.148 or later for the hook; setup leaves it out for an older one.
+Claude Code needs version 2.1.284 or later for the hook to
 run before the first turn of a `claude -p` session. `--no-prefetch` leaves the
 hook out. The guidance gains one line: an agent that already has Oko's answer
 starts from it instead of searching again.

@@ -20,6 +20,8 @@ fn setup_command(exe: &Path, root: &Path, install: &Path, extra: &[&str]) -> Com
         .env_remove("TYPESAFE_API_KEY")
         .env_remove("OKO_RERANKER")
         .env_remove("OKO_RERANKER_URL")
+        // The Codex on the machine running the tests does not decide them.
+        .env("OKO_CODEX", "/no-codex-here")
         .env("TYPESAFE_BASE_URL", "http://127.0.0.1:1")
         // Never this computer's own Lupa or saved choices: no test starts a
         // model server or follows the developer's `oko ranker`.
@@ -214,6 +216,34 @@ fn malformed_guidance_and_empty_credentials_leave_config_unchanged() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("empty TYPESAFE_API_KEY"));
     assert!(!root.join(".codex/config.toml").exists());
 }
+#[cfg(unix)]
+#[test]
+fn a_codex_too_old_for_the_prompt_hook_gets_the_connection_without_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let codex = temp.path().join("codex");
+    for (version, hook) in [("0.148.0", true), ("0.145.0", false), ("0.180.0", true)] {
+        fs::write(&codex, format!("#!/bin/sh\necho 'codex-cli {version}'\n")).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = setup_command(
+            executable(),
+            &root,
+            &temp.path().join("bin"),
+            &["--no-jev", "--client", "codex"],
+        )
+        .env("OKO_CODEX", &codex)
+        .output()
+        .unwrap();
+        assert_ok(&output);
+        let config = fs::read_to_string(root.join(".codex/config.toml")).unwrap();
+        assert!(config.contains("[mcp_servers.oko]"), "{config}");
+        assert_eq!(config.contains("mcp_tool"), hook, "{version}: {config}");
+        let said = String::from_utf8_lossy(&output.stdout).contains("too old for Oko's prompt");
+        assert_eq!(said, !hook, "{version}");
+    }
+}
 #[test]
 fn someone_who_ranks_with_jev_stays_on_jev_until_setup_can_ask() {
     let temp = tempfile::tempdir().unwrap();
@@ -233,6 +263,17 @@ fn someone_who_ranks_with_jev_stays_on_jev_until_setup_can_ask() {
         serde_json::from_slice(&fs::read(install.join("config/settings.json")).unwrap()).unwrap();
     assert_eq!(saved["ranker"], "jev");
     assert_eq!(saved["asked"], false);
+    // The upgrade tells them about Lupa, once.
+    let news = "Oko now has Lupa";
+    assert!(String::from_utf8_lossy(&output.stdout).contains(news));
+    let again = setup(
+        executable(),
+        &root,
+        &install,
+        &["--client", "codex", "--quiet"],
+    );
+    assert_ok(&again);
+    assert!(!String::from_utf8_lossy(&again.stdout).contains(news));
     // Jev's instructions, not Lupa's short ones.
     let guidance = fs::read_to_string(root.join("AGENTS.md")).unwrap();
     assert!(guidance.contains("| Looking for | Use |"), "{guidance}");

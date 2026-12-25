@@ -1326,6 +1326,16 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     );
     Ok(())
 }
+/// Whether setup may read a saved TypeSafe key: Jev ranks, or nobody has
+/// chosen yet and Lupa is not here. macOS then asks the user's permission.
+pub(crate) fn may_read_key() -> bool {
+    let has_lupa = oko::lupa::home().is_ok_and(|home| oko::lupa::installed(&home));
+    let jev =
+        oko::ranking::Backend::from_env().map_or(true, |backend| backend.needs_typesafe_key());
+    let chosen = env::var("OKO_RERANKER").is_ok_and(|value| !value.trim().is_empty())
+        || oko::ranking::saved_ranker().is_some();
+    jev || (!chosen && !has_lupa)
+}
 /// Someone who already ranks with Jev is asked once whether to move to Lupa,
 /// now the default. Until setup can ask (an upgrade runs it without a
 /// terminal), their choice is saved as Jev, so nothing changes under them.
@@ -1337,17 +1347,23 @@ fn choose_ranker(root: &Path, quiet: bool) -> Result<()> {
     if named || saved.as_ref().is_some_and(|saved| saved.asked) {
         return Ok(());
     }
-    let has_lupa = oko::lupa::home().is_ok_and(|home| oko::lupa::installed(&home));
+    if oko::lupa::home().is_ok_and(|home| oko::lupa::installed(&home)) {
+        return Ok(());
+    }
     let has_key = crate::auth::api_key(root)
         .ok()
         .flatten()
         .is_some_and(|key| !crate::config::trim(&key).is_empty());
-    if has_lupa || !has_key {
+    if !has_key {
         return Ok(());
     }
     if quiet || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         if saved.is_none() {
             oko::ranking::save_ranker("jev", false)?;
+            // Said once, even by the quiet setup an upgrade runs: it is news.
+            println!(
+                "You are still using Jev. Oko now has Lupa, a free model that runs on this computer. To switch: `oko ranker lupa`, then `oko lupa install`."
+            );
         }
         return Ok(());
     }
@@ -1477,10 +1493,43 @@ fn refuse_redirected_dirs(options: &Options) -> Result<()> {
     Ok(())
 }
 /// Plans the Codex edit: the server entry and prompt hook in .codex/config.toml.
+/// The first Codex that accepts Oko's prompt hook. An older one refuses to
+/// open a project whose configuration holds it.
+const CODEX_WITH_HOOKS: (u64, u64) = (0, 148);
+
+/// `codex-cli 0.145.0` as (0, 145); None for anything else.
+fn codex_version(text: &str) -> Option<(u64, u64)> {
+    let mut parts = text.split_whitespace().last()?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// The version of the `codex` command (or `OKO_CODEX`) when it is too old for
+/// the prompt hook. With no command found, Codex is taken to be current.
+fn old_codex() -> Option<(u64, u64)> {
+    let program = env::var_os("OKO_CODEX")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| executable_name("codex").into());
+    let output = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    codex_version(&String::from_utf8_lossy(&output.stdout))
+        .filter(|version| *version < CODEX_WITH_HOOKS)
+}
+
 fn codex_edits(target: &Target, plan: &mut Plan) -> Result<()> {
     let options = target.options;
     let config_dir = options.root.join(".codex");
     let path = config_dir.join("config.toml");
+    let wanted = options.hooks && options.prefetch;
+    let old = wanted.then(old_codex).flatten();
+    if let Some((major, minor)) = old {
+        println!(
+            "Your Codex ({major}.{minor}) is too old for Oko's prompt hook, so it is left out; Oko's search still works. Update Codex to {}.{} or newer, then rerun `oko setup --client codex`.",
+            CODEX_WITH_HOOKS.0, CODEX_WITH_HOOKS.1
+        );
+    }
     let before = text(&path)?;
     let after = config(
         before.as_deref().unwrap_or(""),
@@ -1488,7 +1537,7 @@ fn codex_edits(target: &Target, plan: &mut Plan) -> Result<()> {
         &options.root,
         target.rg,
         options.offline,
-        options.hooks && options.prefetch,
+        wanted && old.is_none(),
     )?;
     plan.edits.push(Edit {
         path,
@@ -1844,6 +1893,13 @@ fn print_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codex_versions_are_compared_by_number() {
+        assert_eq!(codex_version("codex-cli 0.145.0\n"), Some((0, 145)));
+        assert_eq!(codex_version("codex-cli 0.150.0-alpha.2"), Some((0, 150)));
+        assert_eq!(codex_version("something else"), None);
+        assert!((0, 99) < CODEX_WITH_HOOKS && (1, 0) > CODEX_WITH_HOOKS);
+    }
     #[test]
     fn lupa_gets_the_short_instructions_and_other_rerankers_the_long_ones() {
         let (lupa, other) = (guidance_for(true), guidance_for(false));
