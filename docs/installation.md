@@ -302,6 +302,47 @@ line Oko appends there for each search; see the
 unchanged. Rerun `oko setup` in each configured project so Codex uses the new
 binary and the updated search guidance in `AGENTS.md`.
 
+## Remove Oko
+
+### From one project
+
+1. In `AGENTS.md` or `CLAUDE.md` (or `AGENTS.override.md`), delete everything
+   from `<!-- oko:search:start -->` to `<!-- oko:search:end -->`.
+2. Remove what setup added for your tool. If a file holds nothing of your own,
+   delete the whole file.
+
+   | Tool | Remove |
+   | --- | --- |
+   | Claude Code | Run `claude mcp remove --scope local oko` in the project. In `.claude/settings.local.json`: the hooks that mention `oko` and the `mcp__oko__search` permission |
+   | Codex | In `.codex/config.toml`: the `[mcp_servers.oko]` and `[mcp_servers.oko.env]` sections and the `UserPromptSubmit` hook with `server = "oko"` |
+   | OpenCode | The `oko` entry in `opencode.json`, and `.opencode/plugins/oko-prefetch.js` |
+   | Pi | The `oko` entry in `.pi/mcp.json`, and `.pi/extensions/oko-prefetch.js` |
+   | Cursor | The `oko` entries in `.cursor/mcp.json`, `.cursor/hooks.json` and `.cursor/cli.json`, and `.cursor/rules/oko.mdc` |
+
+3. Delete the project's entry from `projects.json`, or the next `oko upgrade`
+   sets it up again. The file is in `~/Library/Application Support/oko/bin` on
+   macOS and `~/.local/share/oko/bin` on Linux.
+4. If you like, delete the lines marked `# Oko:` and the paths under them from
+   `.gitignore`. Keep `/.env` if you have such a file.
+
+### From your computer
+
+Remove it from your projects first. If you saved a TypeSafe key, run
+`oko auth logout`. Then stop Lupa:
+
+```sh
+oko lupa stop
+```
+
+Delete Oko's folders. They hold Lupa, setup's copy of Oko, your settings and the
+search cache:
+
+- macOS: `~/Library/Application Support/oko` and `~/Library/Caches/oko`
+- Linux: `~/.local/share/oko`, `~/.config/oko` and `~/.cache/oko`
+
+Last, remove the command itself. With Homebrew, run `brew uninstall oko`. With
+the install script, delete `~/.local/bin/oko` and `~/.local/share/oko`.
+
 ## Troubleshooting
 
 | Problem | Fix |

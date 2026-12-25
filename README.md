@@ -29,10 +29,10 @@ Gemini or Clef, using [your own key](docs/configuration.md#ranking-model).
   <sub>1,285 bugs from three public benchmarks, GPT-6.2 Sol in opencode. <a href="#results">Results</a> · <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">Every run</a></sub>
 </p>
 
-- **Cheaper:** 26–35% fewer tokens and 18–22% lower cost per bug with GPT-6.2 Sol; 17–20% and 10–12% with Gemini 4 Neon.
-- **Fewer detours:** 52–62% fewer tool calls with GPT-6.2 Sol, 22–24% with Gemini 4 Neon.
-- **Same fixes:** level on SWE-bench Verified; with GPT-6.2 Sol, 4 points higher on ContextBench and 2.4 points lower on SWE-bench Multilingual; no measurable change with Gemini.
-- **Local and free:** search and ranking both run on your machine.
+With GPT-6.2 Sol, the agent used 26–35% fewer tokens and 52–62% fewer tool calls,
+and each bug cost 18–22% less. It fixed about as many bugs on SWE-bench Verified
+(399 against 400), 4 points more on ContextBench and 2.4 points fewer on SWE-bench
+Multilingual. With Gemini 4 Neon the savings were smaller: 17–20% of tokens.
 
 ## Quick start
 
@@ -52,7 +52,12 @@ project; `oko upgrade` keeps everything current (with Homebrew, run
 
 Lupa needs an Apple-silicon Mac, or Linux with an NVIDIA card. AMD cards aren't
 supported yet. Without a supported card, Oko still works with a hosted ranker or
-in keyword order; see [Lupa](docs/lupa.md).
+in keyword order. Lupa also needs [uv](https://docs.astral.sh/uv/) or Python 3.10+;
+see [Lupa](docs/lupa.md).
+
+Setup adds an MCP connection, a short section in `AGENTS.md` or `CLAUDE.md`, and a
+hook that searches when you send a code question.
+[What it changes](docs/mcp.md#set-up-a-project) · [How to remove it](docs/installation.md#remove-oko)
 
 <details>
 <summary><strong>Codex:</strong> approve Oko's hook once</summary>
@@ -82,19 +87,61 @@ Start a new session after setup.
 </details>
 
 <details>
-<summary>Platforms, manual install, no-key mode</summary>
+<summary>Platforms, manual install, keyword-only mode</summary>
 
 macOS (Apple Silicon and Intel) and Linux (ARM64 and x64, glibc 2.35+). The
 installer puts `oko` in `~/.local/bin`; add it to your `PATH` if needed.
 [Other install options](docs/installation.md) · [Connect a tool by hand](docs/clients.md) ·
-[Configuration](docs/configuration.md). To search with no ranking model at all,
-add `--no-jev`: keyword order only.
+[Configuration](docs/configuration.md). For keyword order with no
+ranking model at all, run setup with `--no-jev`.
 </details>
+
+## Example
+
+In the source of [Requests](https://github.com/psf/requests), an agent asks Oko
+"where is the netrc password looked up?" The first result, shortened here:
+
+```text
+src/requests/utils.py:231-280 (complete definition)
+231  def get_netrc_auth(
+232      url: _t.UriType, raise_errors: bool = False
+233  ) -> tuple[str, str] | None:
+234      """Returns the Requests tuple auth for a given url from netrc."""
+…
+248          netrc_path = None
+249  
+250          for f in netrc_locations:
+251              loc = os.path.expanduser(f)
+252              if os.path.exists(loc):
+253                  netrc_path = loc
+254                  break
+…
+266          try:
+267              _netrc = netrc(netrc_path).authenticators(host)
+268              if _netrc and any(_netrc):
+269                  # Return with login / password
+270                  login_i = 0 if _netrc[0] else 1
+271                  return (_netrc[login_i] or "", _netrc[2] or "")
+…
+```
+
+The agent gets the code itself with real line numbers, so it can often skip opening
+the file. You can run the same search from your terminal:
+
+```sh
+oko ask "where is the netrc password looked up?"
+```
+
+More in [search options](docs/search.md).
 
 ## Results
 
-The same agent ran each bug twice: alone, and with Oko and Lupa. Each cell is
-agent alone → with Oko.
+The same agent worked on the same bugs alone, and with Oko and Lupa.
+
+<details>
+<summary><strong>Full numbers</strong></summary>
+
+Each cell is agent alone → with Oko.
 
 **GPT-6.2 Sol in opencode**
 
@@ -104,7 +151,7 @@ agent alone → with Oko.
 | **ContextBench** (500 bugs, 8 languages) | 297 → 317 (59.4% → 63.4%) | 130,137 → 95,781 (−26%) | 16.4 → 7.9 (−52%) | 8.8¢ → 7.3¢ (−18%) |
 | **SWE-bench Multilingual** (290 bugs, average of two runs) | 447 → 433 of 580 tries (77.1% → 74.7%) | 106,159 → 69,370 (−35%) | 15.2 → 6.8 (−55%) | 7.5¢ → 5.9¢ (−22%) |
 
-<sub>opencode 1.18.34 with GPT-6.2 Sol at medium effort, read, glob, grep and edit only, one attempt per bug, December 2026. Our own runs, not leaderboard entries. Setup, limits and how each number is counted are on the <a href="https://huggingface.co/bartlomein/lupa-68m">Lupa model page</a>; every session is in the <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">evaluation runs dataset</a>.</sub>
+<sub>opencode 1.18.34 with GPT-6.2 Sol at medium effort, read, glob, grep and edit only, one attempt per bug in each run, December 2026. Percentages use unrounded values. Our own runs, not leaderboard entries. Setup, limits and how each number is counted are on the <a href="https://huggingface.co/bartlomein/lupa-68m">Lupa model page</a>; every session is in the <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">evaluation runs dataset</a>.</sub>
 
 **Gemini 4 Neon in agy**
 
@@ -115,6 +162,7 @@ agent alone → with Oko.
 | **SWE-bench Multilingual** (299 bugs) | 251 → 248 (83.9% → 82.9%) | 619k → 496k (−20%) | 23.8 → 18.1 (−24%) | 55.2¢ → 48.9¢ (−11%) |
 
 <sub>agy 1.6.2 with `gemini-4-neon-medium`, no web, a shell that can only look at files, one attempt per bug, December 2026. Our own runs.</sub>
+</details>
 
 Results from Oko 0.9 and earlier are in [older benchmarks](docs/benchmark-results.md).
 
@@ -122,29 +170,17 @@ Results from Oko 0.9 and earlier are in [older benchmarks](docs/benchmark-result
 smaller tests some agent and model pairs saved nothing. Changes that touch many
 files still need the agent's own exploring.
 
-## Use it from your terminal
-
-```sh
-oko ask "where is authentication handled?"
-oko ask "how are retries handled?" --json
-```
-
-More in [search options](docs/search.md).
-
 ## Commands
 
 | Command | What it is for |
 | --- | --- |
 | `oko setup` | Connect Oko to a coding tool in a project |
-| `oko lupa install` | Download Lupa, the local ranking model (once per computer) |
-| `oko lupa status` · `start` · `stop` · `idle` | See or control Lupa; it starts and stops by itself |
-| `oko ranker` · `oko ranker jev` | Show or switch the ranking model: Lupa (default), Jev, Clef, OpenAI or Gemini |
 | `oko ask "question"` | Search a project from the terminal |
-| `oko rank --input items.json "question"` | Rank documents of your own |
+| `oko ranker` | Show or switch the ranking model |
+| `oko lupa status` | See whether Lupa is installed and running |
 | `oko upgrade` | Install the latest Oko release |
-| `oko auth login` · `status` · `logout` | Save or remove a TypeSafe key (only for the Jev ranker) |
 
-Every command and its options: [Commands](docs/commands.md), or `oko --help`.
+[All commands](docs/commands.md), or `oko --help`.
 
 ## How it works
 
@@ -159,16 +195,9 @@ code question as you send it.
 
 ## Documentation
 
-| I want to… | Guide |
-| --- | --- |
-| Install, upgrade or troubleshoot | [Installation](docs/installation.md) |
-| See every command and its options | [Commands](docs/commands.md) |
-| Connect a tool by hand, or understand the MCP tool | [Client setup](docs/clients.md) · [MCP reference](docs/mcp.md) |
-| Install, start or stop Lupa, the local ranking model | [Lupa](docs/lupa.md) |
-| Configure keys, `.env` or caching | [Configuration](docs/configuration.md) |
-| Capture ranking, response-fitting and session-memory decisions locally | [Diagnostic capture](docs/diagnostics.md) |
-| Search from the terminal, or rank my own documents | [Search](docs/search.md) · [Document ranking](docs/ranking.md) |
-| See benchmarks of Oko 0.9 and earlier | [Older benchmarks](docs/benchmark-results.md) |
+[Installation](docs/installation.md) · [Commands](docs/commands.md) ·
+[Client setup](docs/clients.md) · [MCP reference](docs/mcp.md) · [Lupa](docs/lupa.md) ·
+[Configuration](docs/configuration.md) · [Search](docs/search.md)
 
 ## Contributing
 
