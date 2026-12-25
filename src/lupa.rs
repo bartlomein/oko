@@ -430,16 +430,115 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// A Python 3.10 or newer on PATH.
-fn system_python() -> Option<PathBuf> {
-    ["python3", "python"].into_iter().find_map(|name| {
-        let path = on_path(name)?;
-        let output = Command::new(&path)
-            .args(["-c", "import sys; print(sys.version_info >= (3, 10))"])
-            .output()
-            .ok()?;
-        (String::from_utf8_lossy(&output.stdout).trim() == "True").then_some(path)
-    })
+/// The uv release Oko fetches when this computer has none, with the SHA-256 of
+/// its archive per platform. Platforms PyTorch has no current build for are left out.
+const UV_VERSION: &str = "0.14.0";
+fn uv_archive() -> Option<(&'static str, &'static str)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some((
+            "uv-aarch64-apple-darwin",
+            "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1",
+        )),
+        ("linux", "x86_64") => Some((
+            "uv-x86_64-unknown-linux-gnu",
+            "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9",
+        )),
+        ("linux", "aarch64") => Some((
+            "uv-aarch64-unknown-linux-gnu",
+            "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef",
+        )),
+        _ => None,
+    }
+}
+
+/// Checks a uv archive and puts its `uv` at `target`; a wrong one changes nothing.
+fn unpack_uv(archive: &[u8], name: &str, expected: &str, target: &Path) -> Result<()> {
+    let found: String = Sha256::digest(archive)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if found != expected {
+        bail!("The downloaded uv is not the expected file (SHA-256 {found}).");
+    }
+    let folder = target.parent().context("uv has no folder")?;
+    fs::create_dir_all(folder)?;
+    let work = tempfile::tempdir_in(folder)?;
+    let saved = work.path().join("uv.tar.gz");
+    fs::write(&saved, archive)?;
+    step(
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&saved)
+            .arg("-C")
+            .arg(work.path())
+            .arg(format!("{name}/uv")),
+        "unpacking uv",
+    )?;
+    fs::rename(work.path().join(name).join("uv"), target)?;
+    Ok(())
+}
+
+/// Runs uv: the user's own, else a private copy kept in Lupa's folder, which
+/// brings its own Python and leaves the user's Python and settings alone.
+struct Uv {
+    program: PathBuf,
+    /// Lupa's folder, when the copy is Oko's.
+    own: Option<PathBuf>,
+}
+
+impl Uv {
+    fn find(home: &Path) -> Result<Self> {
+        if let Some(program) = on_path("uv") {
+            return Ok(Self { program, own: None });
+        }
+        let program = home.join("uv").join(UV_VERSION).join("uv");
+        if !program.is_file() {
+            let (name, expected) = uv_archive().context(
+                "Lupa runs on Macs with Apple silicon and on Linux. On this computer, pick another ranking model with `oko ranker`.",
+            )?;
+            let archive = download_uv(name).context(
+                "Cannot download uv, which sets up Lupa's Python. Check the connection and run `oko lupa install` again, or install uv yourself: https://docs.astral.sh/uv/",
+            )?;
+            unpack_uv(&archive, name, expected, &program)?;
+        }
+        Ok(Self {
+            program,
+            own: Some(home.to_owned()),
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        if let Some(home) = &self.own {
+            command
+                .env("UV_PYTHON_INSTALL_DIR", home.join("python"))
+                .env("UV_PYTHON_PREFERENCE", "only-managed")
+                .env("UV_PYTHON_INSTALL_BIN", "0")
+                .env("UV_CACHE_DIR", home.join("uv-cache"));
+        }
+        command
+    }
+
+    /// The private copy's download cache is only useful during an install.
+    fn clean(&self) {
+        if let Some(home) = &self.own {
+            let _ = fs::remove_dir_all(home.join("uv-cache"));
+        }
+    }
+}
+
+fn download_uv(name: &str) -> Result<Vec<u8>> {
+    Ok(reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent(concat!("oko/", env!("CARGO_PKG_VERSION")))
+        .build()?
+        .get(format!(
+            "https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/{name}.tar.gz"
+        ))
+        .send()?
+        .error_for_status()?
+        .bytes()?
+        .to_vec())
 }
 
 fn step(command: &mut Command, what: &str) -> Result<()> {
@@ -463,41 +562,22 @@ pub fn install() -> Result<Option<String>> {
     fs::write(&requirements, REQUIREMENTS)?;
     let venv = home.join("venv");
     println!("1/3 Python environment");
-    if let Some(uv) = on_path("uv") {
-        if !python(&home).exists() {
-            step(
-                Command::new(&uv)
-                    .args(["venv", "--python", "3.12"])
-                    .arg(&venv),
-                "creating the Python environment with uv",
-            )?;
-        }
+    let uv = Uv::find(&home)?;
+    if !python(&home).exists() {
         step(
-            Command::new(&uv)
-                .args(["pip", "install", "--python"])
-                .arg(python(&home))
-                .arg("-r")
-                .arg(&requirements),
-            "installing PyTorch and Sentence Transformers",
+            uv.command().args(["venv", "--python", "3.12"]).arg(&venv),
+            "creating the Python environment with uv",
         )?;
-    } else if let Some(system) = system_python() {
-        if !python(&home).exists() {
-            step(
-                Command::new(&system).args(["-m", "venv"]).arg(&venv),
-                "creating the Python environment",
-            )?;
-        }
-        step(
-            Command::new(python(&home))
-                .args(["-m", "pip", "install", "--disable-pip-version-check", "-r"])
-                .arg(&requirements),
-            "installing PyTorch and Sentence Transformers",
-        )?;
-    } else {
-        bail!(
-            "Lupa needs uv (https://docs.astral.sh/uv/) or Python 3.10 or newer. Install one, then run `oko lupa install` again."
-        );
     }
+    step(
+        uv.command()
+            .args(["pip", "install", "--python"])
+            .arg(python(&home))
+            .arg("-r")
+            .arg(&requirements),
+        "installing PyTorch and Sentence Transformers",
+    )?;
+    uv.clean();
     println!("2/3 Model from https://huggingface.co/{REPO}");
     let model = home.join("model");
     step(
@@ -772,5 +852,35 @@ mod tests {
             .local_addr()
             .unwrap();
         assert!(health_at(closed).is_none());
+    }
+
+    #[test]
+    fn uv_is_unpacked_only_when_its_checksum_matches() {
+        let work = tempfile::tempdir().unwrap();
+        fs::create_dir(work.path().join("uv-test")).unwrap();
+        fs::write(work.path().join("uv-test/uv"), "the program").unwrap();
+        let packed = Command::new("tar")
+            .args(["-czf", "uv.tar.gz", "uv-test"])
+            .current_dir(work.path())
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        let archive = fs::read(work.path().join("uv.tar.gz")).unwrap();
+        let target = work.path().join("home/uv/1/uv");
+        assert!(unpack_uv(&archive, "uv-test", "00", &target).is_err());
+        assert!(!target.exists());
+        let expected = sha256(&work.path().join("uv.tar.gz")).unwrap();
+        unpack_uv(&archive, "uv-test", &expected, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the program");
+    }
+
+    #[test]
+    fn only_the_private_uv_is_kept_to_its_own_folder() {
+        let settings = |own: Option<PathBuf>| {
+            let program = PathBuf::from("uv");
+            Uv { program, own }.command().get_envs().count()
+        };
+        assert_eq!(settings(None), 0);
+        assert_eq!(settings(Some(PathBuf::from("/lupa"))), 4);
     }
 }

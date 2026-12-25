@@ -16,8 +16,9 @@ oko lupa install
 
 This downloads once per computer, into one folder that every project shares:
 about 1 GB on a Mac, about 6 GB on Linux (PyTorch's NVIDIA libraries are most
-of it). It needs [uv](https://docs.astral.sh/uv/) or Python 3.10 or
-newer; Oko makes a Python environment of its own and does not touch yours.
+of it). Nothing has to be installed first: Oko uses your
+[uv](https://docs.astral.sh/uv/) if you have it, and otherwise downloads a
+private copy that brings its own Python. It does not touch your Python.
 Running the command again is safe: finished parts are reused.
 
 | | |
@@ -102,6 +103,6 @@ of your own, Oko installs, starts and stops nothing.
 `venv/` (Python and PyTorch), `model/` (the weights, checked against a known
 SHA-256 after download), `server/` (the script Oko runs), `server.log` (what
 the server printed last time it started) and `settings.json` (your `idle`
-choice). Deleting the folder removes Lupa; `oko lupa install` brings it back.
+choice). If you had no uv, also `uv/` and `python/`, Oko's private copies. Deleting the folder removes Lupa; `oko lupa install` brings it back.
 
 The server listens on `127.0.0.1:8732` only and makes no network calls.

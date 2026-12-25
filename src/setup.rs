@@ -1816,7 +1816,11 @@ fn print_summary(
             }
         );
     }
-    println!("No Jev request was made; key validity and tool selection are not yet tested.");
+    if !options.offline
+        && oko::ranking::Backend::from_env().is_ok_and(|backend| backend.needs_typesafe_key())
+    {
+        println!("No Jev request was made; key validity and tool selection are not yet tested.");
+    }
     if shared_pi {
         println!(
             ".pi/mcp.json already existed, so it was not added to .gitignore; it now holds paths for this machine. Keep that change out of shared commits."

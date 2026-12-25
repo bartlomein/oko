@@ -52,8 +52,7 @@ project; `oko upgrade` keeps everything current (with Homebrew, run
 
 Lupa needs an Apple-silicon Mac, or Linux with an NVIDIA card. AMD cards aren't
 supported yet. Without a supported card, Oko still works with a hosted ranker or
-in keyword order. Lupa also needs [uv](https://docs.astral.sh/uv/) or Python 3.10+;
-see [Lupa](docs/lupa.md).
+in keyword order; see [Lupa](docs/lupa.md).
 
 Setup adds an MCP connection, a short section in `AGENTS.md` or `CLAUDE.md`, and a
 hook that searches when you send a code question.
