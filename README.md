@@ -32,7 +32,7 @@ Gemini or Clef, using [your own key](docs/configuration.md#ranking-model).
 - **Cheaper:** 26–35% fewer tokens and 18–22% lower cost per bug with GPT-6.2 Sol; 17–20% and 10–12% with Gemini 4 Neon.
 - **Fewer detours:** 52–62% fewer tool calls with GPT-6.2 Sol, 22–24% with Gemini 4 Neon.
 - **Same fixes:** level on SWE-bench Verified; with GPT-6.2 Sol, 4 points higher on ContextBench and 2.4 points lower on SWE-bench Multilingual; no measurable change with Gemini.
-- **Local and free:** search and ranking both run on your machine ([privacy](docs/privacy.md)).
+- **Local and free:** search and ranking both run on your machine.
 
 ## Quick start
 
@@ -151,13 +151,13 @@ Every command and its options: [Commands](docs/commands.md), or `oko --help`.
 ## How it works
 
 Oko searches your project locally (keywords, symbols and file structure), then
-asks [Lupa](docs/lupa.md), a small model running on your machine, which of the
+asks [Lupa](docs/lupa.md) (or another ranking model you pick) which of the
 candidates actually answer the question, and returns those excerpts with exact
 line numbers. Oko starts Lupa when a search needs it and Lupa stops itself after
 an hour without one. `oko setup` connects it to your tool as an MCP server, adds short
 guidance to the instructions your tool reads, and installs a hook that answers a
 code question as you send it.
-[What setup changes](docs/mcp.md#set-up-a-project) · [Privacy](docs/privacy.md).
+[What setup changes](docs/mcp.md#set-up-a-project).
 
 ## Documentation
 
@@ -171,7 +171,6 @@ code question as you send it.
 | Capture ranking, response-fitting and session-memory decisions locally | [Diagnostic capture](docs/diagnostics.md) |
 | Search from the terminal, or rank my own documents | [Search](docs/search.md) · [Document ranking](docs/ranking.md) |
 | See benchmarks of Oko 0.9 and earlier | [Older benchmarks](docs/benchmark-results.md) |
-| Know what leaves my machine | [Privacy](docs/privacy.md) |
 
 ## Contributing
 
