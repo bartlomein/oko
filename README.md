@@ -28,9 +28,9 @@ code is not sent anywhere to be ranked.
   <sub>1,285 bugs from three public benchmarks, the same agent with and without Oko. <a href="#results">Results</a> · <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">Every run</a></sub>
 </p>
 
-- **Cheaper:** 26–35% fewer tokens and 18–22% lower cost per bug.
-- **Fewer detours:** 52–62% fewer tool calls.
-- **Same fixes:** level on SWE-bench Verified, 4 points higher on ContextBench, 2.4 points lower on SWE-bench Multilingual.
+- **Cheaper:** 26–35% fewer tokens and 18–22% lower cost per bug with GPT-6.2 Sol; 17–20% and 10–12% with Gemini 4 Neon.
+- **Fewer detours:** 52–62% fewer tool calls with GPT-6.2 Sol, 22–24% with Gemini 4 Neon.
+- **Same fixes:** level on SWE-bench Verified; with GPT-6.2 Sol, 4 points higher on ContextBench and 2.4 points lower on SWE-bench Multilingual; no measurable change with Gemini.
 - **Local and free:** search and ranking both run on your machine ([privacy](docs/privacy.md)).
 
 ## Quick start
@@ -94,6 +94,8 @@ add `--no-jev`: keyword order only.
 The same agent ran each bug twice: alone, and with Oko and Lupa. Each cell is
 agent alone → with Oko.
 
+**GPT-6.2 Sol in opencode**
+
 | Benchmark | Bugs fixed | Tokens per bug | Tool calls per bug | Cost per bug |
 | --- | --- | --- | --- | --- |
 | **SWE-bench Verified** (495 bugs) | 400 → 399 (80.8% → 80.6%) | 79,114 → 53,295 (−33%) | 13.7 → 5.3 (−62%) | 6.2¢ → 4.8¢ (−22%) |
@@ -101,6 +103,16 @@ agent alone → with Oko.
 | **SWE-bench Multilingual** (290 bugs, average of two runs) | 447 → 433 of 580 tries (77.1% → 74.7%) | 106,159 → 69,370 (−35%) | 15.2 → 6.8 (−55%) | 7.5¢ → 5.9¢ (−22%) |
 
 <sub>opencode 1.18.34 with GPT-6.2 Sol at medium effort, read, glob, grep and edit only, one attempt per bug, December 2026. Our own runs, not leaderboard entries. Setup, limits and how each number is counted are on the <a href="https://huggingface.co/bartlomein/lupa-68m">Lupa model page</a>; every session is in the <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">evaluation runs dataset</a>.</sub>
+
+**Gemini 4 Neon in agy**
+
+| Benchmark | Bugs fixed | Tokens per bug | Tool calls per bug | Cost per bug |
+| --- | --- | --- | --- | --- |
+| **SWE-bench Verified** (500 bugs) | 433 → 431 (86.6% → 86.2%) | 629k → 514k (−18%) | 22.8 → 17.4 (−24%) | 57.0¢ → 50.4¢ (−12%) |
+| **ContextBench** (499 bugs) | 282 → 282 (56.5% → 56.5%) | 715k → 593k (−17%) | 25.7 → 20.1 (−22%) | 61.8¢ → 55.5¢ (−10%) |
+| **SWE-bench Multilingual** (299 bugs) | 251 → 248 (83.9% → 82.9%) | 619k → 496k (−20%) | 23.8 → 18.1 (−24%) | 55.2¢ → 48.9¢ (−11%) |
+
+<sub>agy 1.6.2 with `gemini-4-neon-medium`, no web, a shell that can only look at files, one attempt per bug, December 2026. Our own runs.</sub>
 
 ### Earlier results, with the Jev ranker
 
@@ -140,8 +152,8 @@ with its own search and once with Oko, in the same run. Means per session.
 ## Where Oko helps less
 
 - **Without a graphics card, Lupa is too slow.** A search takes over 10 seconds on a processor alone, longer than Oko waits. `oko lupa install` says so and points you to Jev.
-- **It saves tokens, not always fixes.** On SWE-bench Multilingual the fix rate was 2.4 points lower with Oko.
-- **Agents that already search with few calls have less to save.** The Lupa results are from one agent and one LLM.
+- **It saves tokens, not always fixes.** On SWE-bench Multilingual with GPT-6.2 Sol the fix rate was 2.4 points lower with Oko.
+- **Agents that already search with few calls have less to save.** Gemini 4 Neon in Google's `agy` saved 17–20% of tokens, against 26–35% for GPT-6.2 Sol in opencode. In smaller tests with other agents and models the saving was smaller, and in some there was none.
 - **Cursor's own search is already fast,** so Oko saves less time there: mostly tokens and tool calls.
 - **Duplicated code can mislead it.** When two files hold identical copies of a function, Oko may show the wrong one first; one Astro edit task in our benchmark fails this way.
 - **Big changes across many files:** one search returns five places, so an issue touching many files still needs the agent's own exploring.
