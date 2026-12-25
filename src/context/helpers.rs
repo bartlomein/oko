@@ -10,7 +10,7 @@ use crate::{
     search::{self, Chunk},
 };
 use serde::Serialize;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tree_sitter::{Node, ParseOptions, Parser};
 
 #[derive(Clone, Debug, Serialize)]
@@ -121,7 +121,7 @@ impl ContextPacket {
             corpus,
             &path,
             PARSED_FILE_BYTES,
-            Some(started + Duration::from_millis(50)),
+            Some(started + super::step_budget(50)),
         ) else {
             return vec![];
         };
@@ -144,8 +144,7 @@ impl ContextPacket {
         {
             return vec![];
         }
-        let mut cancel =
-            |_: &tree_sitter::ParseState| started.elapsed() > Duration::from_millis(50);
+        let mut cancel = |_: &tree_sitter::ParseState| started.elapsed() > super::step_budget(50);
         let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
         let Some(tree) = parser.parse_with_options(
             &mut read,
@@ -162,7 +161,7 @@ impl ContextPacket {
         let mut visited = 0;
         while let Some(node) = stack.pop() {
             visited += 1;
-            if visited > 32_768 || started.elapsed() > Duration::from_millis(50) {
+            if visited > 32_768 || started.elapsed() > super::step_budget(50) {
                 return vec![];
             }
             if matches!(node.kind(), "function_item" | "function_signature_item") {

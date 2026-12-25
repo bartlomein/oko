@@ -2,7 +2,7 @@
 //! resolve arbitrary receivers, inherited methods, decorators or dynamic dispatch.
 //! Missing/ambiguous evidence means retain the old inclusion link.
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tree_sitter::{Node, ParseOptions, Parser};
 
 #[derive(Default)]
@@ -155,7 +155,7 @@ impl PythonScopes {
             corpus,
             path,
             crate::navigation::PARSED_FILE_BYTES,
-            Some(started + Duration::from_millis(50)),
+            Some(started + super::step_budget(50)),
         )?;
         if lines.is_empty() || *lines.last_key_value()?.0 != lines.len() || lines.len() > 32_768 {
             return None;
@@ -165,8 +165,7 @@ impl PythonScopes {
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .ok()?;
-        let mut cancel =
-            |_: &tree_sitter::ParseState| started.elapsed() > Duration::from_millis(50);
+        let mut cancel = |_: &tree_sitter::ParseState| started.elapsed() > super::step_budget(50);
         let mut read = |offset: usize, _: tree_sitter::Point| &source.as_bytes()[offset..];
         let tree = parser.parse_with_options(
             &mut read,
@@ -184,7 +183,7 @@ impl PythonScopes {
         let mut visited = 0;
         while let Some(node) = stack.pop() {
             visited += 1;
-            if visited > 32_768 || started.elapsed() > Duration::from_millis(50) {
+            if visited > 32_768 || started.elapsed() > super::step_budget(50) {
                 return None;
             }
             if matches!(node.kind(), "class_definition" | "function_definition") {

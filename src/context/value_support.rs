@@ -3,7 +3,7 @@
 use super::selective::{identifiers, lookup_request};
 use super::*;
 use crate::navigation::DefinitionKind;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,7 +42,7 @@ impl ContextPacket {
             .map(|r| r.excerpt.path.clone())
             .collect();
         for path in paths {
-            if started.elapsed() > Duration::from_millis(50) || !nav.has_complete_syntax(&path) {
+            if started.elapsed() > super::step_budget(50) || !nav.has_complete_syntax(&path) {
                 continue;
             }
             let chunks: Vec<_> = corpus.iter().filter(|c| c.path == path).collect();

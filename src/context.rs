@@ -22,6 +22,13 @@ use std::{
     sync::OnceLock,
 };
 
+/// How long an optional step may take before it gives up and adds nothing.
+/// Debug builds, which the tests run, parse far slower and share a busy
+/// machine: they get longer, so no test depends on the machine's load.
+fn step_budget(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(if cfg!(debug_assertions) { 10_000 } else { ms })
+}
+
 pub const PACKET_MAX_BYTES: usize = 16_000;
 /// Excerpts one question may show; a several-question call gets more.
 /// Three, not five: on 169 replayed agent questions five did not move

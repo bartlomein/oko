@@ -2,7 +2,7 @@
 //! fitting. Every executable line, string, candidate and source order survives.
 use super::selective::lookup_request;
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +26,7 @@ impl ContextPacket {
         let mut parsed: HashMap<String, Option<ParsedLines>> = HashMap::new();
         let mut changes = vec![];
         for result in &mut self.results {
-            if started.elapsed() > Duration::from_millis(150) {
+            if started.elapsed() > super::step_budget(150) {
                 break;
             }
             let old = &result.excerpt;

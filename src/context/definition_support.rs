@@ -2,7 +2,7 @@
 use super::selective::{identifiers, lookup_request, names_and_uses};
 use super::*;
 use crate::navigation::{Definition, DefinitionKind, PARSED_FILE_BYTES};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,7 +114,7 @@ impl ContextPacket {
             corpus,
             &primary.path,
             PARSED_FILE_BYTES,
-            Some(started + Duration::from_millis(50)),
+            Some(started + super::step_budget(50)),
         ) else {
             return vec![];
         };
@@ -142,7 +142,7 @@ impl ContextPacket {
             .collect();
         let mut changes = vec![];
         for (index, support) in original.results.iter().enumerate().skip(1) {
-            if started.elapsed() > Duration::from_millis(50) {
+            if started.elapsed() > super::step_budget(50) {
                 break;
             }
             let old = &support.excerpt;

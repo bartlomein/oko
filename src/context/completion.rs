@@ -5,10 +5,7 @@ use crate::{
     navigation::{DefinitionKind, NavigationIndex, PARSED_FILE_BYTES},
     search::{self, Chunk},
 };
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Instant};
 
 impl ContextPacket {
     /// Propose one atomic completion using parser boundaries and captured source.
@@ -61,7 +58,7 @@ impl ContextPacket {
         let mut lines = BTreeMap::new();
         let mut examined = 0usize;
         for chunk in corpus {
-            if started.elapsed() > Duration::from_millis(50) {
+            if started.elapsed() > super::step_budget(50) {
                 return None;
             }
             if chunk.path != old.path {
