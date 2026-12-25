@@ -1336,6 +1336,32 @@ pub(crate) fn may_read_key() -> bool {
         || oko::ranking::saved_ranker().is_some();
     jev || (!chosen && !has_lupa)
 }
+/// The choice typed at a question. Anything that is not one of `choices`, such
+/// as the next command pasted too early, is asked for again; None when the
+/// input ends without an answer.
+fn answer<T: Copy>(
+    input: &mut impl std::io::BufRead,
+    choices: &[(&str, T)],
+    again: &str,
+) -> Result<Option<T>> {
+    use std::io::Write;
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            println!();
+            return Ok(None);
+        }
+        let typed = line.trim();
+        if let Some((_, choice)) = choices
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(typed))
+        {
+            return Ok(Some(*choice));
+        }
+        print!("{again}");
+        std::io::stdout().flush()?;
+    }
+}
 /// Someone who already ranks with Jev is asked once whether to move to Lupa,
 /// now the default. Until setup can ask (an upgrade runs it without a
 /// terminal), their choice is saved as Jev, so nothing changes under them.
@@ -1371,12 +1397,13 @@ fn choose_ranker(root: &Path, quiet: bool) -> Result<()> {
         "Oko now ranks with Lupa: free, and it runs on this computer (a one-time download: about 1 GB on a Mac, 6 GB on Linux).\nSwitch to Lupa, or keep Jev? [lupa/jev] (default: lupa) "
     );
     std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    let choice = if answer.trim().eq_ignore_ascii_case("jev") {
-        "jev"
-    } else {
-        "lupa"
+    let choice = answer(
+        &mut std::io::stdin().lock(),
+        &[("", "lupa"), ("lupa", "lupa"), ("jev", "jev")],
+        "Please type lupa or jev, or press Enter for lupa: ",
+    )?;
+    let Some(choice) = choice else {
+        return Ok(());
     };
     oko::ranking::save_ranker(choice, true)?;
     println!("Saved. Change it any time with `oko ranker lupa` or `oko ranker jev`.");
@@ -1433,12 +1460,18 @@ fn lupa_step(root: &Path, quiet: bool) -> Result<()> {
         "Lupa is the model that ranks your search results. It is free and runs on this computer.\nDownload it now (once per computer: about 1 GB on a Mac, 6 GB on Linux)? [Y/n] "
     );
     std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    if matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "" | "y" | "yes"
-    ) {
+    let download = answer(
+        &mut std::io::stdin().lock(),
+        &[
+            ("", true),
+            ("y", true),
+            ("yes", true),
+            ("n", false),
+            ("no", false),
+        ],
+        "Please type y or n, or press Enter for yes: ",
+    )?;
+    if download == Some(true) {
         let device = oko::lupa::install()?;
         without_graphics_card(root, device.as_deref())
     } else {
@@ -1893,6 +1926,18 @@ fn print_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_command_pasted_at_a_question_is_not_an_answer() {
+        let choices = [("", true), ("y", true), ("n", false)];
+        let typed = |text: &str| answer(&mut text.as_bytes(), &choices, "again").unwrap();
+        assert_eq!(typed("\n"), Some(true));
+        assert_eq!(typed(" Y \n"), Some(true));
+        assert_eq!(typed("n\n"), Some(false));
+        assert_eq!(typed("oko ask \"where?\"\n\n"), Some(true));
+        assert_eq!(typed("oko ask \"where?\"\nn\n"), Some(false));
+        assert_eq!(typed("oko ask \"where?\"\n"), None);
+        assert_eq!(typed(""), None);
+    }
     #[test]
     fn codex_versions_are_compared_by_number() {
         assert_eq!(codex_version("codex-cli 0.145.0\n"), Some((0, 145)));
