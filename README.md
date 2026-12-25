@@ -38,6 +38,11 @@ Multilingual. With Gemini 4 Neon the savings were smaller: 17–20% of tokens.
 
 ```sh
 brew install bartlomein/tap/oko
+```
+
+Homebrew asks you to confirm any tool outside its main list. Type `y` to continue.
+
+```sh
 cd your-project
 oko setup --client claude     # or codex, cursor, opencode, pi, all
 ```
