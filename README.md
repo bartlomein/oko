@@ -151,11 +151,11 @@ Each cell is agent alone → with Oko.
 
 | Benchmark | Bugs fixed | Tokens per bug | Tool calls per bug | Cost per bug |
 | --- | --- | --- | --- | --- |
-| **SWE-bench Verified** (495 bugs) | 400 → 399 (80.8% → 80.6%) | 79,114 → 53,295 (−33%) | 13.7 → 5.3 (−62%) | 6.2¢ → 4.8¢ (−22%) |
+| **SWE-bench Verified** (495 bugs) | 400 → 399 (80.8% → 80.6%) | 79,113 → 53,294 (−33%) | 13.7 → 5.3 (−62%) | 6.2¢ → 4.8¢ (−22%) |
 | **ContextBench** (500 bugs, 8 languages) | 297 → 317 (59.4% → 63.4%) | 130,137 → 95,781 (−26%) | 16.4 → 7.9 (−52%) | 8.8¢ → 7.3¢ (−18%) |
 | **SWE-bench Multilingual** (290 bugs, average of two runs) | 447 → 433 of 580 tries (77.1% → 74.7%) | 106,159 → 69,370 (−35%) | 15.2 → 6.8 (−55%) | 7.5¢ → 5.9¢ (−22%) |
 
-<sub>opencode 1.18.34 with GPT-6.2 Sol at medium effort, read, glob, grep and edit only, one attempt per bug in each run, December 2026. Percentages use unrounded values. Our own runs, not leaderboard entries. Setup, limits and how each number is counted are on the <a href="https://huggingface.co/bartlomein/lupa-68m">Lupa model page</a>; every session is in the <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">evaluation runs dataset</a>.</sub>
+<sub>opencode 1.18.34 with GPT-6.2 Sol at medium effort, read, glob, grep and edit only, one attempt per bug in each run, December 2026. Percentages use unrounded values. Our own runs, not leaderboard entries. Setup, limits and how each number is counted are in <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs/blob/main/EVALUATION.md">how Lupa was tested</a>; every session is in the <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">evaluation runs dataset</a>.</sub>
 
 **Gemini 4 Neon in agy**
 
