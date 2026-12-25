@@ -2356,6 +2356,13 @@ fn lupa_named_rust_lookup_includes_implementation_only_on_its_active_backend() {
     // The application's separate default remains Lupa.
     let baseline = rust_named_lookup(root.path(), None, false, "CaptureBuffer");
     let baseline_text = baseline["result"]["content"][0]["text"].as_str().unwrap();
+    // Each lookup starts its own server, which indexes in the background: the
+    // first answer says "built now" or "rescanned" by which one came first.
+    let answer = |response: &Value| {
+        response["result"]["content"]
+            .to_string()
+            .replacen(", built now", ", rescanned", 1)
+    };
     assert!(
         baseline_text.contains("pub enum CaptureBuffer {"),
         "{baseline}"
@@ -2369,7 +2376,8 @@ fn lupa_named_rust_lookup_includes_implementation_only_on_its_active_backend() {
     ] {
         let unchanged = rust_named_lookup(root.path(), Some(backend), offline, "CaptureBuffer");
         assert_eq!(
-            unchanged["result"]["content"], baseline["result"]["content"],
+            answer(&unchanged),
+            answer(&baseline),
             "backend={backend}, --no-jev={offline}"
         );
     }

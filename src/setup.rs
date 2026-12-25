@@ -1457,7 +1457,7 @@ fn lupa_step(root: &Path, quiet: bool) -> Result<()> {
         return Ok(());
     }
     print!(
-        "Lupa is the model that ranks your search results. It is free and runs on this computer.\nDownload it now (once per computer: about 1 GB on a Mac, 6 GB on Linux)? [Y/n] "
+        "Lupa is the model that ranks your search results. It is free and runs on this computer.\nIt comes from https://huggingface.co/bartlomein/lupa-68m\nDownload it now (once per computer: about 1 GB on a Mac, 6 GB on Linux)? [Y/n] "
     );
     std::io::stdout().flush()?;
     let download = answer(
