@@ -15,17 +15,18 @@
 </p>
 
 Oko gives Claude Code, Codex, Cursor, OpenCode and Pi a better code search. When
-you ask your agent about your code, Oko has already found the relevant source,
-so the agent spends fewer rounds searching and reading files it does not need.
+you ask your agent about your code, Oko searches first and hands it the best
+matches, so the agent spends fewer rounds searching and reading files.
 
 The ranking is done by [Lupa](https://huggingface.co/bartlomein/lupa-68m), a
 small open model that runs on your own computer. No account, no key, and your
-code is not sent anywhere to be ranked.
+code is not sent anywhere to be ranked. You can also rank with Jev, OpenAI,
+Gemini or Clef, using [your own key](docs/configuration.md#ranking-model).
 
 <p align="center">
-  <img alt="Bar chart. The same coding agent alone and with Oko and Lupa on SWE-bench Verified, ContextBench and SWE-bench Multilingual. Bugs fixed stays about level; tokens per bug fall 26 to 35 percent; tool calls per bug fall 52 to 62 percent." src="docs/images/lupa-results.png" width="900">
+  <img alt="Bar chart. GPT-6.2 Sol in opencode, alone and with Oko and Lupa, on SWE-bench Verified, ContextBench and SWE-bench Multilingual. Bugs fixed stays about level; tokens per bug fall 26 to 35 percent; tool calls per bug fall 52 to 62 percent." src="docs/images/lupa-results.png" width="900">
   <br>
-  <sub>1,285 bugs from three public benchmarks, the same agent with and without Oko. <a href="#results">Results</a> · <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">Every run</a></sub>
+  <sub>1,285 bugs from three public benchmarks, GPT-6.2 Sol in opencode. <a href="#results">Results</a> · <a href="https://huggingface.co/datasets/bartlomein/lupa-68m-eval-runs">Every run</a></sub>
 </p>
 
 - **Cheaper:** 26–35% fewer tokens and 18–22% lower cost per bug with GPT-6.2 Sol; 17–20% and 10–12% with Gemini 4 Neon.
@@ -49,8 +50,9 @@ your tool to Oko for this project and checks the connection. Run it once per
 project; `oko upgrade` keeps everything current (with Homebrew, run
 `brew upgrade oko` first).
 
-Lupa wants an Apple-silicon Mac or Linux with an NVIDIA card. Without a graphics
-card it is too slow, and Oko says so; see [Lupa](docs/lupa.md).
+Lupa needs an Apple-silicon Mac, or Linux with an NVIDIA card. AMD cards aren't
+supported yet. Without a supported card, Oko still works with a hosted ranker or
+in keyword order; see [Lupa](docs/lupa.md).
 
 <details>
 <summary><strong>Codex:</strong> approve Oko's hook once</summary>
@@ -114,56 +116,18 @@ agent alone → with Oko.
 
 <sub>agy 1.6.2 with `gemini-4-neon-medium`, no web, a shell that can only look at files, one attempt per bug, December 2026. Our own runs.</sub>
 
-### Earlier results, with the Jev ranker
+Results from Oko 0.9 and earlier are in [older benchmarks](docs/benchmark-results.md).
 
-Before Lupa, Oko ranked with [Jev](https://typesafe.ai/), TypeSafe AI's hosted
-model, which is still available (`oko ranker jev`). These were measured with Jev
-on Oko 0.9 and earlier. The same task given to the same coding tool twice, once
-with its own search and once with Oko, in the same run. Means per session.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-sessions-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/agent-sessions-light.svg">
-    <img alt="Bar chart: with Oko and the Jev ranker, Claude Code spends 47% less time, 44% fewer tokens and 89% fewer tool calls; Codex 26%, 43% and 80%; OpenCode 47%, 43% and 87%; Pi 51%, 33% and 85%; Cursor 6%, 40% and 65%." src="docs/images/agent-sessions-light.svg" width="760">
-  </picture>
-  <br>
-  <sub>Nine coding tasks on Astro, HTTPX and ripgrep, three runs each. <a href="docs/benchmark-results.md#agent-sessions">Method</a></sub>
-</p>
-
-| Coding tool | Time | Tokens | Tool calls | Tasks passed (without → with) |
-| --- | --- | --- | --- | --- |
-| Claude Code | **47% less**<br><sub>12.1 → 6.4 s</sub> | **44% less**<br><sub>24,271 → 13,627</sub> | **89% less**<br><sub>3.5 → 0.4</sub> | 19 → 20 of 20 |
-| Codex | **26% less**<br><sub>13.8 → 10.2 s</sub> | **43% less**<br><sub>45,395 → 26,004</sub> | **80% less**<br><sub>3.0 → 0.6</sub> | 20 → 20 of 20 |
-| OpenCode | **47% less**<br><sub>18.0 → 9.6 s</sub> | **43% less**<br><sub>13,196 → 7,528</sub> | **87% less**<br><sub>3.7 → 0.5</sub> | 21 → 21 of 21 |
-| Pi | **51% less**<br><sub>16.7 → 8.2 s</sub> | **33% less**<br><sub>9,737 → 6,495</sub> | **85% less**<br><sub>3.6 → 0.5</sub> | 20 → 21 of 21 |
-| Cursor | **6% less**<br><sub>52.3 → 49.2 s</sub> | **40% less**<br><sub>182,940 → 109,520</sub> | **65% less**<br><sub>8.0 → 2.8</sub> | 26 → 24 of 27 |
-
-<sub>Models: Claude Sonnet 5.5 (Claude Code), GPT-6.1 Sol (Codex, OpenCode, Pi), Grok 4.7 High (Cursor), at their default or low effort. Cursor's row is from its own run on the previous release; the others are from October 2026. Each tool counts tokens its own way, so compare within a row. Small benchmark; your results will vary. [Method, per-task results and caveats](docs/benchmark-results.md#agent-sessions) · [raw data](benchmarks/published/).</sub>
-
-### Other benchmarks, with the Jev ranker
-
-| Benchmark | What it tests | Oko | Best comparison |
-| --- | --- | --- | --- |
-| [Sense's agent benchmark](docs/benchmark-results.md#senses-agent-benchmark-against-sense) | Six multi-step tasks, Claude Opus 4.7, run against Sense the same evening | Found **88%** of the locations to cite, at **half the cost** | Sense: 63% |
-| [Agent Retrieval Bench](docs/benchmark-results.md#agent-retrieval-bench) | 345 tasks: find the files a developer needs next | Right file ranked first most often: **0.40**, [checked by the benchmark's maintainers](https://github.com/eyuansu62/agent-retrieval-bench/blob/main/docs/community_results.md#oko) | Best published method: 0.24 |
-| [SWE-Explore](docs/benchmark-results.md#swe-explore) | 848 real issues: rank the code fixing agents needed | One search ranks it within the range of agents that explore for many turns: **0.82** | Agents: 0.72–0.95 |
-
-## Where Oko helps less
-
-- **Without a graphics card, Lupa is too slow.** A search takes over 10 seconds on a processor alone, longer than Oko waits. `oko lupa install` says so and points you to Jev.
-- **It saves tokens, not always fixes.** On SWE-bench Multilingual with GPT-6.2 Sol the fix rate was 2.4 points lower with Oko.
-- **Agents that already search with few calls have less to save.** Gemini 4 Neon in Google's `agy` saved 17–20% of tokens, against 26–35% for GPT-6.2 Sol in opencode. In smaller tests with other agents and models the saving was smaller, and in some there was none.
-- **Cursor's own search is already fast,** so Oko saves less time there: mostly tokens and tool calls.
-- **Duplicated code can mislead it.** When two files hold identical copies of a function, Oko may show the wrong one first; one Astro edit task in our benchmark fails this way.
-- **Big changes across many files:** one search returns five places, so an issue touching many files still needs the agent's own exploring.
+**Limits:** agents that already search with few calls have less to save, and in
+smaller tests some agent and model pairs saved nothing. Changes that touch many
+files still need the agent's own exploring.
 
 ## Use it from your terminal
 
 ```sh
 oko ask "where is authentication handled?"
 oko ask "how are retries handled?" --json
-oko stats                     # what ranking has cost you
+oko stats                     # what Jev ranking has cost you
 ```
 
 More in [search options](docs/search.md).
@@ -206,7 +170,7 @@ code question as you send it.
 | Configure keys, `.env` or caching | [Configuration](docs/configuration.md) |
 | Capture ranking, response-fitting and session-memory decisions locally | [Diagnostic capture](docs/diagnostics.md) |
 | Search from the terminal, or rank my own documents | [Search](docs/search.md) · [Document ranking](docs/ranking.md) |
-| See every benchmark and how it was run | [Benchmark results](docs/benchmark-results.md) |
+| See benchmarks of Oko 0.9 and earlier | [Older benchmarks](docs/benchmark-results.md) |
 | Know what leaves my machine | [Privacy](docs/privacy.md) |
 
 ## Contributing

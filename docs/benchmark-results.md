@@ -1,6 +1,9 @@
-# Benchmark results
+# Older benchmarks
 
 [← Back to Oko](../README.md#results)
+
+These results are from Oko 0.9 and earlier, ranked with Jev, TypeSafe AI's hosted
+model. Current results, with Lupa, are in the [README](../README.md#results).
 
 Four benchmarks: two public retrieval benchmarks that score what Oko returns,
 our own agent benchmark that times whole coding sessions, and Sense's agent
@@ -334,9 +337,19 @@ lot, which is why the table above stays as it was measured.
 
 ## Agent sessions
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/agent-sessions-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="images/agent-sessions-light.svg">
+    <img alt="Bar chart: with Oko and the Jev ranker, Claude Code spends 47% less time, 44% fewer tokens and 89% fewer tool calls; Codex 26%, 43% and 80%; OpenCode 47%, 43% and 87%; Pi 51%, 33% and 85%; Cursor 6%, 40% and 65%." src="images/agent-sessions-light.svg" width="760">
+  </picture>
+  <br>
+  <sub>Nine coding tasks on Astro, HTTPX and ripgrep, three runs each.</sub>
+</p>
+
 ### Oko 0.9.0: Claude Code, Codex, OpenCode and Pi (October 2026)
 
-The release this page describes. The same nine tasks on Astro, HTTPX and ripgrep,
+The last release ranked with Jev. The same nine tasks on Astro, HTTPX and ripgrep,
 each client with its own search and with Oko (setup's guidance and the prompt
 hook), interleaved in one run on 20 October 2026. Models: Claude Sonnet 5.5
 (`claude-sonnet-5-5`) in Claude Code; GPT-6.1 Sol in Codex, OpenCode and Pi; low

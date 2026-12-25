@@ -24,7 +24,7 @@ Running the command again is safe: finished parts are reused.
 |---|---|
 | macOS with an Apple chip | Runs on the Mac's GPU: about a second a search. |
 | Linux with an NVIDIA card | Runs on the card: a fraction of a second a search. |
-| No graphics card | Runs on the processor: 10 to 15 seconds a search on a fast desktop, longer than Oko waits, so most searches come back in keyword order. `oko lupa install` says so; with a TypeSafe key saved it switches you to Jev, and without one it tells you how. |
+| No graphics card, or an AMD or Intel one on Linux | Runs on the processor: 10 to 15 seconds a search on a fast desktop, longer than Oko waits, so most searches come back in keyword order. `oko lupa install` says so; with a TypeSafe key saved it switches you to Jev, and without one it tells you how. |
 | Windows | Not supported yet. |
 
 ## On and off
