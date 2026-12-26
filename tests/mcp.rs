@@ -2314,6 +2314,17 @@ fn rust_named_lookup_args(root: &Path, backend: Option<&str>, offline: bool, arg
     response
 }
 
+/// The visible answer, to compare across servers. Each lookup starts its own,
+/// which indexes in the background: whether the first answer says "built now",
+/// "watched" or "rescanned" depends only on which came first.
+fn answer(response: &Value) -> String {
+    let mut text = response["result"]["content"].to_string();
+    for word in [", built now", ", watched"] {
+        text = text.replacen(word, ", rescanned", 1);
+    }
+    text
+}
+
 /// Keep definitions far enough apart that existing whole-file and neighbouring
 /// definition rendering cannot supply the implementation without completion.
 fn separated_rust_sections(sections: &[&str]) -> String {
@@ -2356,13 +2367,6 @@ fn lupa_named_rust_lookup_includes_implementation_only_on_its_active_backend() {
     // The application's separate default remains Lupa.
     let baseline = rust_named_lookup(root.path(), None, false, "CaptureBuffer");
     let baseline_text = baseline["result"]["content"][0]["text"].as_str().unwrap();
-    // Each lookup starts its own server, which indexes in the background: the
-    // first answer says "built now" or "rescanned" by which one came first.
-    let answer = |response: &Value| {
-        response["result"]["content"]
-            .to_string()
-            .replacen(", built now", ", rescanned", 1)
-    };
     assert!(
         baseline_text.contains("pub enum CaptureBuffer {"),
         "{baseline}"
@@ -2413,7 +2417,8 @@ fn lupa_named_rust_lookup_includes_implementation_only_on_its_active_backend() {
     for (backend, offline) in [("jev", false), ("rerank-api", false), ("lupa", true)] {
         let unchanged = rust_named_lookup_args(root.path(), Some(backend), offline, args.clone());
         assert_eq!(
-            unchanged["result"]["content"], baseline_with_question["result"]["content"],
+            answer(&unchanged),
+            answer(&baseline_with_question),
             "question plus symbols: backend={backend}, --no-jev={offline}"
         );
     }
@@ -2476,7 +2481,7 @@ fn lupa_named_rust_lookup_does_not_guess_between_same_named_owners() {
     }
     let response = rust_named_lookup(root.path(), Some("lupa"), false, "AmbiguousCapture");
     let baseline = rust_named_lookup(root.path(), Some("jev"), false, "AmbiguousCapture");
-    assert_eq!(response["result"]["content"], baseline["result"]["content"]);
+    assert_eq!(answer(&response), answer(&baseline));
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("pub struct AmbiguousCapture;"), "{text}");
     assert!(!text.contains("first_owner_only"), "{text}");
