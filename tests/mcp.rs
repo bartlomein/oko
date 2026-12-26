@@ -35,10 +35,21 @@ impl Client {
         cache: &Path,
         env: &[(&str, &str)],
     ) -> Self {
+        Self::start_with_roots(&[root], offline, endpoint, cache, env)
+    }
+
+    /// Several folders, or none, as the Claude Desktop bundle passes them.
+    fn start_with_roots(
+        roots: &[&Path],
+        offline: bool,
+        endpoint: Option<&str>,
+        cache: &Path,
+        env: &[(&str, &str)],
+    ) -> Self {
         let metrics = tempfile::tempdir().unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_oko"));
         cmd.args(["mcp", "--root"])
-            .arg(root)
+            .args(roots)
             .env("OKO_METRICS_FILE", metrics.path().join("metrics.jsonl"))
             .env("OKO_JEV_LOG_DIR", metrics.path().join("jev-log"))
             .env("OKO_CACHE_DIR", cache)
@@ -47,6 +58,8 @@ impl Client {
             .env_remove("TYPESAFE_DEFAULT_MODEL")
             // These tests fake Jev's server; Lupa is the default reranker.
             .env("OKO_RERANKER", "jev")
+            // No test may start or download a model.
+            .env("OKO_LUPA_AUTOSTART", "0")
             // A switch exported in the shell that runs the tests must not
             // decide what "unset" means in them.
             .env_remove("OKO_PREFETCH_GROW")
@@ -426,6 +439,170 @@ fn invalid_arguments_boundaries_and_missing_key_are_recoverable() {
             .contains("No TypeSafe key")
     );
 }
+/// The Claude Desktop bundle: every field of its form but the folder is optional.
+#[test]
+fn the_desktop_bundle_ranks_with_the_key_or_name_its_form_holds() {
+    let root = fixture();
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    fs::create_dir(&config).unwrap();
+    let nowhere = "http://127.0.0.1:1";
+    // The ranker a search used, or what a failed search told the agent.
+    let search = |form: &[(&str, &str)]| {
+        let cache = tempfile::tempdir().unwrap();
+        let mut env = vec![
+            ("OKO_BUNDLE", "1"),
+            ("OKO_RERANKER", ""),
+            ("OKO_RERANKER_URL", nowhere),
+            ("OKO_CONFIG_DIR", config.to_str().unwrap()),
+            ("TYPESAFE_BASE_URL", nowhere),
+            ("OKO_BUNDLE_RANKER", "${user_config.ranker}"),
+            ("OKO_BUNDLE_KEY", "${user_config.api_key}"),
+            ("TYPESAFE_API_KEY", "${user_config.typesafe_api_key}"),
+            ("OPENAI_API_KEY", ""),
+            ("GEMINI_API_KEY", ""),
+            ("CLOUDFLARE_API_TOKEN", ""),
+            ("CLOUDFLARE_ACCOUNT_ID", ""),
+        ];
+        env.extend(form);
+        let mut client = Client::start_with_env(root.path(), false, None, cache.path(), &env);
+        client.initialize();
+        let response = client.search(json!({"question":"auth"}));
+        if response["result"]["isError"] == true {
+            return response["result"]["content"].to_string();
+        }
+        response["metrics"]["reranker"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(search(&[]), "lupa");
+    // Saved for the terminal, whose environment holds that key; not here.
+    fs::write(config.join("settings.json"), r#"{"ranker":"openai"}"#).unwrap();
+    assert_eq!(search(&[]), "lupa");
+    // Saved by the older form, whose only key was TypeSafe's.
+    assert_eq!(search(&[("TYPESAFE_API_KEY", "k")]), "jev");
+    let form = |ranker, key| search(&[("OKO_BUNDLE_RANKER", ranker), ("OKO_BUNDLE_KEY", key)]);
+    for (ranker, key) in [
+        ("jev", "k"),
+        ("openai", "k"),
+        ("gemini", "k"),
+        ("clef", "a:k"),
+        ("lupa", "k"),
+    ] {
+        assert_eq!(form(ranker, key), ranker);
+    }
+    for (ranker, key) in [("gemni", "k"), ("gemini", ""), ("clef", "k"), ("", "k")] {
+        let said = form(ranker, key);
+        assert!(said.contains("Settings, Extensions, Oko"), "{said}");
+    }
+}
+
+/// Installed but not configured: Oko starts, searches nothing and says why.
+#[test]
+fn the_desktop_bundle_starts_without_a_folder_and_asks_for_one() {
+    let none: [&[&Path]; 3] = [
+        &[],
+        &[Path::new("")],
+        &[Path::new("${user_config.project}")],
+    ];
+    for folders in none {
+        let cache = tempfile::tempdir().unwrap();
+        let own = cache.path().to_str().unwrap();
+        let env = [
+            ("OKO_BUNDLE", "1"),
+            ("OKO_RERANKER", ""),
+            ("OKO_CONFIG_DIR", own),
+            ("OKO_LUPA_HOME", own),
+        ];
+        let mut client = Client::start_with_roots(folders, false, None, cache.path(), &env);
+        let hello = client.request("initialize", json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"oko-tests","version":"1"}}));
+        let told = hello["result"]["instructions"].as_str().unwrap();
+        assert!(told.contains("not set up"), "{told}");
+        client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        let prepared = client.wait_for_prewarm();
+        assert_eq!(prepared["cache"]["readFiles"], 0, "{prepared}");
+        let response = client.search(json!({"question":"auth"}));
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let said = response["result"]["content"].to_string();
+        assert!(said.contains("pick the project folder"), "{said}");
+    }
+}
+
+#[test]
+fn the_desktop_bundle_searches_the_picked_project_named_in_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let file = |path: &str, text: &str| {
+        let path = home.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    file("shop/src/cart.rs", "fn checkout_total() {}\n");
+    file("api/src/login.rs", "fn checkout_login() {}\n");
+    file("old/api/src/token.rs", "fn checkout_token() {}\n");
+    let at = |name: &str| home.path().join(name);
+    let own = home.path().join("home");
+    let own = own.to_str().unwrap();
+    let env = [
+        ("OKO_BUNDLE", "1"),
+        ("OKO_RERANKER", ""),
+        ("OKO_CONFIG_DIR", own),
+        ("OKO_LUPA_HOME", own),
+    ];
+    let (shop, api, old, gone) = (at("shop"), at("api"), at("old/api"), at("gone"));
+    let start = |roots: &[&Path]| {
+        let cache = tempfile::tempdir().unwrap();
+        let mut client = Client::start_with_roots(roots, false, None, cache.path(), &env);
+        client.initialize();
+        (client, cache)
+    };
+    // A folder that moved does not take the others with it.
+    let (mut client, _cache) = start(&[&shop, &api, &gone, &shop]);
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let search = tools.iter().find(|tool| tool["name"] == "search").unwrap();
+    let schema = &search["inputSchema"];
+    assert_eq!(schema["required"], json!(["directory"]));
+    let said = schema["properties"]["directory"]["description"].to_string();
+    assert!(said.contains("one of: shop, api."), "{said}");
+    let mut ask = |directory: Value| {
+        let response = client.search(json!({"question":"checkout","directory":directory}));
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let inside = api.join("src").display().to_string();
+    for (directory, found) in [
+        ("shop", "cart.rs"),
+        ("shop/src", "cart.rs"),
+        ("api/", "login.rs"),
+        (inside.as_str(), "login.rs"),
+    ] {
+        let said = ask(json!(directory));
+        assert!(said.contains(found), "{directory}: {said}");
+        assert_eq!(said.contains("cart.rs"), found == "cart.rs", "{said}");
+    }
+    for wrong in [json!(null), json!("."), json!("old"), json!("/")] {
+        let said = ask(wrong);
+        assert!(
+            said.contains("to search, or a folder inside it: shop, api."),
+            "{said}"
+        );
+    }
+    let said = ask(json!("shop/../old"));
+    assert!(said.contains("inside the configured workspace"), "{said}");
+
+    // Two folders of one name go by their whole paths.
+    let (mut client, _cache) = start(&[&api, &old]);
+    let old = old.canonicalize().unwrap().display().to_string();
+    let response = client.search(json!({"question":"checkout","directory":old}));
+    let said = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(said.contains("token.rs"), "{said}");
+    // One folder needs no name.
+    let (mut client, _cache) = start(&[&shop]);
+    let response = client.search(json!({"question":"checkout"}));
+    let said = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(said.contains("cart.rs"), "{said}");
+}
+
 #[test]
 fn server_instructions_stay_brief_and_subdirectory_searches_state_their_path_base() {
     let root = tempfile::tempdir().unwrap();

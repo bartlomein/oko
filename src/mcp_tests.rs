@@ -121,7 +121,7 @@ fn a_root_with_stray_spaces_resolves_when_the_exact_path_does_not_exist() {
     let project = directory.path().canonicalize().unwrap();
     let padded = format!(" {} ", project.display());
     let (root, _) = workspace(&["--root".into(), padded], Path::new("/")).unwrap();
-    assert_eq!(root, project);
+    assert_eq!(root, [project]);
     let missing = workspace(
         &["--root".into(), " /no/such/oko/root".into()],
         Path::new("/"),

@@ -49,6 +49,11 @@ oko setup --client opencode     # or claude, codex, cursor, pi, all
 
 Without Homebrew: `curl -fsSL https://raw.githubusercontent.com/bartlomein/oko/main/install.sh | sh`.
 
+**Using the Claude Desktop app?** You don't need a terminal. Download the `.mcpb`
+file from the [latest release](https://github.com/bartlomein/oko/releases/latest),
+open it, pick your project folders and save. It works in chats and Code chats, on
+a Mac. [More about it](docs/installation.md#claude-desktop-mcp-bundle)
+
 Then use your coding tool as usual. The first setup offers to download Lupa,
 once per computer (about 1 GB on a Mac, about 6 GB on Linux). Setup connects
 your tool to Oko for this project and checks the connection. Run it once per

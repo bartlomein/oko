@@ -22,12 +22,16 @@ import tempfile
 import zipfile
 
 DESCRIPTION = 'Code search for coding agents: ranked, exact excerpts with line numbers.'
-LONG_DESCRIPTION = (
-    'Oko answers questions about your code with the relevant excerpts, current file text with '
-    'exact line numbers, ranked by a relevance model (Jev, from TypeSafe AI; a key is needed). '
-    'This bundle adds Oko\'s search tool for one project folder. In Claude Code, Codex, Cursor, '
-    'OpenCode and Pi, `brew install bartlomein/tap/oko` and `oko setup` in a project also add '
-    'Oko\'s answer to each prompt before the agent starts, where most of its savings come from.')
+# Claude Desktop spaces lists out widely, so this is short paragraphs only.
+LONG_DESCRIPTION = '\n\n'.join([
+    '🔴 **Oko does not work until you pick a project folder.** Click Configure, add one or more and save.',
+    'Oko helps Claude find the right code in your projects. When you save, it downloads '
+    '[Lupa](https://huggingface.co/bartlomein/lupa-68m), its free local reranker (about 1 GB, once).',
+    'It works in Claude chats and Code chats. For Code chats, it adds a setting to '
+    '`.claude/settings.local.json` in each folder you pick.',
+    'Using Claude Code in a terminal, Codex, Cursor, OpenCode or Pi? '
+    '[Install Oko there instead](https://github.com/bartlomein/oko#readme).',
+])
 ICON = Path(__file__).resolve().parents[1] / 'docs/images/oko-icon.png'
 # Reproducible archives: one timestamp for every entry.
 ZIP_TIME = (2020, 1, 1, 0, 0, 0)
@@ -38,6 +42,11 @@ def extract(archive, into):
         tar.extractall(into, filter='data')
     (folder,) = [path for path in Path(into).iterdir() if path.is_dir()]
     return folder
+
+
+def optional(title, description, sensitive=False):
+    return {'type': 'string', 'title': title, 'description': description, 'sensitive': sensitive,
+            'required': False, 'default': ''}
 
 
 def manifest(version):
@@ -62,8 +71,11 @@ def manifest(version):
                 'command': '${__dirname}/server/oko',
                 'args': ['mcp', '--root', '${user_config.project}'],
                 'env': {
-                    # The bundle cannot install Lupa (that needs a terminal), so it ranks with Jev.
-                    'OKO_RERANKER': 'jev',
+                    # src/bundle.rs settles the ranker from these; all empty means Lupa.
+                    'OKO_BUNDLE': '1',
+                    'OKO_BUNDLE_RANKER': '${user_config.ranker}',
+                    'OKO_BUNDLE_KEY': '${user_config.api_key}',
+                    # Not in the form since 1.0.2: a key an older version saved.
                     'TYPESAFE_API_KEY': '${user_config.typesafe_api_key}',
                     'OKO_RIPGREP': '${__dirname}/server/rg',
                 },
@@ -74,19 +86,19 @@ def manifest(version):
         'user_config': {
             'project': {
                 'type': 'directory',
-                'title': 'Project folder',
-                'description': 'Click Browse and pick the project Oko searches.',
-                'required': True,
+                'title': 'Project folders (required)',
+                'description': '🔴 Oko does not work until you pick one. Add single projects, not a folder with all of them.',
+                # Claude Desktop leaves an extension off, even after saving, when a
+                # field it knows is required was empty at install. So Oko itself
+                # requires the folder: src/bundle.rs refuses to search without one.
+                'required': False,
+                # Claude Desktop passes each folder as an argument of its own.
+                'multiple': True,
+                'default': [],
             },
-            # Required: an empty override would disable a key saved with
-            # `oko auth login`, so an optional field could not fall back to it.
-            'typesafe_api_key': {
-                'type': 'string',
-                'title': 'TypeSafe API key',
-                'description': 'For ranking with Jev; from your TypeSafe AI account.',
-                'sensitive': True,
-                'required': True,
-            },
+            'ranker': optional(
+                'Ranker (optional)', 'Empty = Lupa, free, downloads by itself. Or type jev, openai, gemini or clef.'),
+            'api_key': optional('API key (optional)', 'Not needed for Lupa.', sensitive=True),
         },
         'compatibility': {'platforms': ['darwin']},
     }

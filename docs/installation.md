@@ -17,12 +17,28 @@ the release archive: Oko with its bundled ripgrep, which stays private to Oko.
 ## Claude Desktop (MCP Bundle)
 
 Each release includes `oko-vX-macos.mcpb`, which Claude Desktop installs:
-open it, pick the project folder and enter your TypeSafe key (the bundle ranks
-with Jev, not Lupa, for now). Oko is also listed
+open it, install it, then add your project folders under **Configure** and save.
+Oko does not search until you add one. Add single projects rather than the folder
+that holds them all: Oko keeps what it reads in memory. With several, Claude names the project each
+search is for. When you save, Oko
+downloads [Lupa](https://huggingface.co/bartlomein/lupa-68m), its free local
+reranker (about 1 GB, once, Apple silicon only). Until it is ready, results come in
+keyword order and Claude says how far the download is. To use a hosted ranker
+instead, type its name in the Ranker field before you save (`jev`, `openai`,
+`gemini` or `clef`) and paste its key in the API key field. For Clef, the key is
+your Cloudflare account ID and token, written `ACCOUNT_ID:TOKEN`. If an older
+version saved your TypeSafe key, Oko keeps ranking with Jev until you type `lupa`
+in the Ranker field. To change rankers later, change that field and save: `lupa`
+downloads Lupa if it is not there yet. Oko is also listed
 in the official [MCP Registry](https://registry.modelcontextprotocol.io) as
-`io.github.bartlomein/oko`. This adds Oko's search tool for that folder only;
-the answer `oko setup` adds to each prompt in Claude Code, Codex, Cursor,
-OpenCode and Pi is not part of it. macOS only for now.
+`io.github.bartlomein/oko`. macOS only for now.
+
+It works in Claude Desktop's chats and Code chats, for those folders only. In a
+Code chat, Oko adds what it finds to a code question before Claude starts. For
+that, saving adds a prompt hook to `.claude/settings.local.json` in each folder,
+unless `oko setup` already connected it. The hook does nothing while Claude
+Desktop is closed or after you remove Oko. For Claude Code in a terminal, Codex,
+Cursor, OpenCode and Pi, use `oko setup`.
 
 ## Install script
 
@@ -39,7 +55,7 @@ less install-oko.sh
 sh install-oko.sh
 ```
 
-The installer defaults to `v1.0.1`, the release it was published with. A draft or
+The installer defaults to `v1.0.2`, the release it was published with. A draft or
 private release is not anonymously downloadable.
 
 To select a version or custom absolute installation paths, set these variables
@@ -47,12 +63,12 @@ on the `sh` process (not on `curl`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bartlomein/oko/main/install.sh |
-  OKO_VERSION=v1.0.1 sh
+  OKO_VERSION=v1.0.2 sh
 ```
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OKO_VERSION` | `v1.0.1` | Published release to download; the `v` prefix is optional. |
+| `OKO_VERSION` | `v1.0.2` | Published release to download; the `v` prefix is optional. |
 | `OKO_INSTALL_DIR` | `~/.local/share/oko` | Version directories containing binaries and license notices. |
 | `OKO_BIN_DIR` | `~/.local/bin` | Directory containing the `oko` symlink. |
 
@@ -89,7 +105,7 @@ Download the matching archive and `SHA256SUMS` from
 In the download directory, substitute your chosen filename:
 
 ```sh
-archive=oko-v1.0.1-aarch64-apple-darwin.tar.gz
+archive=oko-v1.0.2-aarch64-apple-darwin.tar.gz
 grep "  ${archive}$" SHA256SUMS | shasum -a 256 -c - &&
 tar -xzf "$archive" &&
 "./${archive%.tar.gz}/oko" --version
@@ -171,6 +187,20 @@ configured project. For a source installation, update your checkout, rerun
 context before its first turn, so it skips a round of searching. Other prompts get
 nothing. `--no-prefetch` leaves it out. See [the MCP guide](mcp.md) for how it
 decides.
+
+### Upgrading to 1.0.2
+
+This release is about [Claude Desktop](#claude-desktop-mcp-bundle). Download the new
+`.mcpb` file, open it, add your project folders and save.
+
+- **No key needed.** Oko ranks with Lupa, which downloads when you save.
+- **Several folders** instead of one.
+- **Code chats** get what Oko finds before Claude starts.
+- **Already using Jev there:** a saved key keeps working. Type `lupa` in the Ranker
+  field to switch. If Oko stops using Jev after the update, type `jev` and your key.
+
+Nothing changes for the other coding tools. `oko upgrade` (with Homebrew, run
+`brew upgrade oko` first) brings them to this version.
 
 ### Upgrading to 1.0.1
 

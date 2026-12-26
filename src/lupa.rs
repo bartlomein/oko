@@ -176,16 +176,149 @@ pub fn ensure(wait: Duration) -> Result<State> {
 
 /// Why a search came back in keyword order, when Lupa is the reason: said to
 /// the agent, which can pass the one command on to its user.
-pub fn fallback_note() -> Option<&'static str> {
+pub fn fallback_note() -> Option<String> {
     if !managed() || health().is_some() {
         return None;
     }
-    let installed = home().is_ok_and(|home| installed(&home));
+    let home = home().ok();
+    let installed = home.as_deref().is_some_and(installed);
+    if !installed && in_bundle() {
+        return Some(bundle_note(home.as_deref()));
+    }
     Some(if installed {
         "Lupa, Oko's ranking model, is still starting, so these are keyword matches in keyword order; treat them as leads and verify them. The next search will be ranked.\n"
     } else {
         "Lupa, Oko's ranking model, is not installed on this computer, so these are keyword matches in keyword order; treat them as leads and verify them. Tell the user once: run `oko lupa install` to get ranked results.\n"
-    })
+    }
+    .into())
+}
+
+/// Whether this process runs from the Claude Desktop bundle.
+pub fn in_bundle() -> bool {
+    std::env::var("OKO_BUNDLE").is_ok_and(|value| value == "1")
+}
+
+/// Whether Lupa has a build for this computer: PyTorch has none for Intel Macs.
+pub fn runs_here() -> bool {
+    !cfg!(all(target_os = "macos", target_arch = "x86_64"))
+}
+
+/// A download started from the bundle, as the files it leaves tell it: Claude
+/// Desktop runs more than one server at a time, and each must know.
+#[derive(Debug, PartialEq)]
+enum Download {
+    /// None was started.
+    None,
+    Running,
+    /// It ended without finishing; its last words.
+    Failed(String),
+}
+
+fn download(home: &Path) -> Download {
+    let Ok(pid) = fs::read_to_string(home.join("install.pid")) else {
+        return Download::None;
+    };
+    // The number may belong to another program by now.
+    let running = Command::new("ps")
+        .args(["-p", pid.trim(), "-o", "command="])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("lupa install"));
+    if running {
+        return Download::Running;
+    }
+    let log = fs::read(home.join("install.log")).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    let last = log.lines().rev().find(|line| !line.trim().is_empty());
+    Download::Failed(last.unwrap_or("no reason given").trim().to_owned())
+}
+
+/// What a finished install takes, for telling how far one is.
+const INSTALLED_BYTES: u64 = 1_150_000_000;
+
+fn folder_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?)))
+        .map(|(path, meta)| {
+            if meta.is_dir() {
+                folder_bytes(&path)
+            } else {
+                meta.len()
+            }
+        })
+        .sum()
+}
+
+/// Roughly how much of a running download is done. Packages pass through uv's
+/// cache on their way into the environment, so the larger of the two counts.
+fn percent_done(home: &Path) -> u64 {
+    let packages = folder_bytes(&home.join("uv-cache")).max(folder_bytes(&home.join("venv")));
+    let done = packages + folder_bytes(&home.join("model"));
+    (done * 100 / INSTALLED_BYTES).min(99)
+}
+
+/// Runs `oko lupa install` on its own for the Claude Desktop bundle, whose
+/// user may have no terminal: once their folders are saved, unless they named
+/// another ranker. Returns what the download was doing before this call.
+fn download_in_background(home: &Path) -> Result<Download> {
+    fs::create_dir_all(home).with_context(|| format!("Cannot create {}", home.display()))?;
+    // Claude Desktop starts two servers at the same moment: only one downloads.
+    let lock = fs::File::create(home.join("install.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock only takes the descriptor, which `lock` keeps open;
+        // closing it at the end of this call releases the lock.
+        unsafe {
+            libc::flock(lock.as_raw_fd(), libc::LOCK_EX);
+        }
+    }
+    let before = download(home);
+    if before != Download::Running && !installed(home) {
+        let log = fs::File::create(home.join("install.log"))?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["lupa", "install"])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        own_session(&mut command);
+        let mut child = command.spawn().context("Cannot start Lupa's download")?;
+        fs::write(home.join("install.pid"), child.id().to_string())?;
+        std::thread::spawn(move || child.wait());
+    }
+    drop(lock);
+    Ok(before)
+}
+
+/// The note for the bundle while Lupa is not there yet.
+fn bundle_note(home: Option<&Path>) -> String {
+    const ORDER: &str =
+        "these are keyword matches in keyword order; treat them as leads and verify them.";
+    if !runs_here() {
+        return format!(
+            "Lupa, Oko's reranker, does not run on Intel Macs, so {ORDER} Tell the user once: for ranked results, open Settings, Extensions, Oko, Configure in Claude Desktop, type jev, openai, gemini or clef as Ranker with its key as API key, and save.\n"
+        );
+    }
+    let state = match home {
+        Some(home) if autostarts() => match download_in_background(home) {
+            Ok(Download::Running) => {
+                format!("is downloading, about {}% done", percent_done(home))
+            }
+            Ok(Download::None) => "has started downloading (about 1 GB, once)".into(),
+            Ok(Download::Failed(reason)) => {
+                format!("stopped downloading ({reason}) and is being tried again")
+            }
+            Err(error) => format!("could not be downloaded ({error:#})"),
+        },
+        _ => "is not installed".into(),
+    };
+    format!(
+        "Lupa, Oko's reranker, {state}, so {ORDER} Tell the user that in one short sentence; Oko uses Lupa by itself when it is ready.\n"
+    )
 }
 
 /// [`ensure`] for callers that must never fail or print: the MCP server and
@@ -194,7 +327,14 @@ pub fn fallback_note() -> Option<&'static str> {
 /// and machines where a model server must not appear by itself).
 pub fn autostart() {
     if managed() && autostarts() {
-        let _ = ensure(Duration::ZERO);
+        let state = ensure(Duration::ZERO);
+        if in_bundle()
+            && runs_here()
+            && matches!(state, Ok(State::NotInstalled))
+            && let Ok(home) = home()
+        {
+            let _ = download_in_background(&home);
+        }
     }
 }
 
@@ -324,6 +464,22 @@ fn write_server(home: &Path) -> Result<PathBuf> {
     Ok(directory.join("serve.py"))
 }
 
+/// Gives a command its own session, so it outlives this process and the
+/// terminal or app that started it.
+fn own_session(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+}
+
 fn spawn(home: &Path) -> Result<()> {
     let script = write_server(home)?;
     let model = home.join("model");
@@ -364,18 +520,7 @@ fn spawn(home: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Its own session: the server outlives this command and the terminal.
-        // SAFETY: setsid is async-signal-safe and touches no memory.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
+    own_session(&mut command);
     let child = command
         .spawn()
         .with_context(|| format!("Cannot start Lupa with {}", python(home).display()))?;
@@ -728,6 +873,25 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| value.to_string())
         }
+    }
+
+    #[test]
+    fn a_download_that_died_says_why() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(download(home.path()), Download::None);
+        // A live process that is not an install.
+        fs::write(
+            home.path().join("install.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.path().join("install.log"),
+            "1/3 Python\nno network\n\n",
+        )
+        .unwrap();
+        let ended = download(home.path());
+        assert_eq!(ended, Download::Failed("no network".into()));
     }
 
     #[test]

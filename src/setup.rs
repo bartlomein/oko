@@ -1046,8 +1046,13 @@ fn claude_settings(original: &str, exe: &Path, prefetch: bool) -> Result<String>
     Ok(serde_json::to_string_pretty(&doc)? + "\n")
 }
 /// Whether a hook handler is one setup installed: a command running
-/// `oko hook`, or a call to the `oko` server's search.
-fn installed_by_setup(handler: &serde_json::Value) -> bool {
+/// `oko hook`, or a call to the `oko` server's search. The Claude Desktop
+/// bundle's counts too, so that a folder never gets both.
+pub(crate) fn installed_by_setup(handler: &serde_json::Value) -> bool {
+    #[cfg(unix)]
+    if crate::desktop::is_ours(handler) {
+        return true;
+    }
     runs_oko_hook(handler["command"].as_str().unwrap_or(""))
         || (handler["type"] == "mcp_tool" && handler["server"] == "oko")
 }
@@ -1063,7 +1068,7 @@ fn runs_oko_hook(command: &str) -> bool {
         && rest.trim_start().starts_with("hook ")
 }
 /// A path as one word for `sh`, quoted only when it needs to be.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
             .chars()

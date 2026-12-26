@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.bartlomein/oko",
   "title": "Oko",
-  "description": "Code search for coding agents: ranked, exact excerpts with line numbers.",
+  "description": "Code search for coding agents: ranked, exact excerpts. Free, runs on your computer, no key.",
   "repository": {
     "url": "https://github.com/bartlomein/oko",
     "source": "github"
@@ -26,9 +26,15 @@
       },
       "environmentVariables": [
         {
-          "name": "TYPESAFE_API_KEY",
-          "description": "TypeSafe AI key for ranking with Jev.",
-          "isRequired": true,
+          "name": "OKO_BUNDLE_RANKER",
+          "description": "Optional. Empty means Lupa, a free model on your computer. Or jev, openai, gemini or clef.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "OKO_BUNDLE_KEY",
+          "description": "Optional. The key for jev, openai, gemini or clef. Not needed for Lupa.",
+          "isRequired": false,
           "isSecret": true
         }
       ]

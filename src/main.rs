@@ -1,6 +1,9 @@
 mod auth;
 mod benchmark;
+mod bundle;
 mod config;
+#[cfg(unix)]
+mod desktop;
 mod hook;
 mod mcp;
 mod setup;
@@ -1117,6 +1120,12 @@ fn run() -> Result<()> {
         return ranker(&args[1..], &cwd);
     }
     if args.first().is_some_and(|arg| arg == "hook") {
+        // The Claude Desktop bundle's hook: its running server does the work.
+        #[cfg(unix)]
+        if args.get(1).is_some_and(|arg| arg == "desktop-prompt") {
+            desktop::hook();
+            return Ok(());
+        }
         // A prompt hook never waits for Lupa: it starts it for the next prompt.
         oko::lupa::autostart();
         if args.get(1).is_some_and(|arg| arg == "cursor-prompt") {
@@ -1366,6 +1375,10 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    if let Ok(cwd) = env::current_dir() {
+        // SAFETY: nothing has started a thread yet.
+        unsafe { bundle::choose_ranker(&env::args().skip(1).collect::<Vec<_>>(), &cwd) };
+    }
     let outcome = {
         let _trace = oko::diagnostics::span("command", || {
             let command = env::args().nth(1);
