@@ -20,6 +20,7 @@ oko setup --client claude     # Claude Code
 oko setup --client opencode   # OpenCode 1 and 2
 oko setup --client pi         # Pi 1.0+
 oko setup --client cursor     # Cursor 3.x
+oko setup --client antigravity # Antigravity app and agy
 oko setup --client all
 ```
 
@@ -85,7 +86,7 @@ the agent will choose Oko.
 
 Setup adds Oko’s guidance to your project’s agent instructions. After a manual
 connection, add the contents of [`src/guidance.md`](../src/guidance.md) yourself
-(`AGENTS.md` for Codex, OpenCode, Pi and Cursor, `CLAUDE.md` for Claude Code). It says when to use Oko, that excerpts
+(`AGENTS.md` for Codex, OpenCode, Pi, Cursor and Antigravity, `CLAUDE.md` for Claude Code). It says when to use Oko, that excerpts
 are exact file contents, and when to stop searching, with good and bad examples;
 project instructions are where agents look for this, not tool descriptions.
 
@@ -162,3 +163,36 @@ Cursor adds new project servers switched off: open **Customize > MCPs**, click
 For the Cursor CLI (`agent`), allow Oko's tool in `.cursor/cli.json`:
 `{"permissions": {"allow": ["Mcp(oko:search)"]}}`. The CLI does not run the
 prompt hook.
+
+## Antigravity by hand
+
+Merge this into `.agents/mcp_config.json` in your project. `eager` shows the model
+the search tool itself; otherwise it sees only the name:
+
+```json
+{
+  "mcpServers": {
+    "oko": {
+      "command": "/absolute/path/to/oko",
+      "args": ["mcp", "--root", "/absolute/path/to/project"],
+      "tools": {"search": {"eager": true}}
+    }
+  }
+}
+```
+
+For the prompt hook, add this to `.agents/hooks.json`:
+
+```json
+{
+  "oko": {
+    "PreInvocation": [
+      {"type": "command", "command": "/absolute/path/to/oko hook antigravity-prompt --root /absolute/path/to/project", "timeout": 15}
+    ]
+  }
+}
+```
+
+Trust the folder when Antigravity asks: until then the app ignores a project's
+hooks and tools. See Antigravity's documentation on [MCP](https://antigravity.google/docs/mcp)
+and [hooks](https://antigravity.google/docs/hooks).

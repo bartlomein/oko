@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/bartlomein/oko" alt="MIT license"></a>
 </p>
 
-Oko gives Claude Code, Codex, Cursor, OpenCode and Pi a better code search. When
+Oko gives Claude Code, Codex, Cursor, OpenCode, Pi and Antigravity a better code search. When
 you ask your agent about your code, Oko searches first and hands it the best
 matches, so the agent spends fewer rounds searching and reading files.
 
@@ -44,7 +44,7 @@ Homebrew asks you to confirm any tool outside its main list. Type `y` to continu
 
 ```sh
 cd your-project
-oko setup --client opencode     # or claude, codex, cursor, pi, all
+oko setup --client opencode     # or claude, codex, cursor, pi, antigravity, all
 ```
 
 Without Homebrew: `curl -fsSL https://raw.githubusercontent.com/bartlomein/oko/main/install.sh | sh`.
@@ -80,6 +80,13 @@ The first time you open the project, Codex shows **Hooks need review**. Choose
 
 Cursor adds a project's tools switched off. Open **Customize > MCPs**, click
 **oko** and turn it on.
+</details>
+
+<details>
+<summary><strong>Antigravity:</strong> trust the folder</summary>
+
+Works in the app and the `agy` command. Trust the project's folder when
+Antigravity asks, then start a new chat.
 </details>
 
 <details>

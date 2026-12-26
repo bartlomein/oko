@@ -12,6 +12,7 @@ oko setup --client claude          # Claude Code
 oko setup --client opencode        # OpenCode 1 and 2
 oko setup --client pi              # Pi 1.0+
 oko setup --client cursor          # Cursor 3.x
+oko setup --client antigravity     # Antigravity app and agy
 oko setup --client claude,opencode # several, or: --client all
 # Or select a project explicitly:
 oko setup --root /absolute/path/to/project
@@ -45,6 +46,7 @@ What setup connects depends on the tool:
 | OpenCode 1 and 2 | `opencode.json` in the project, or `.opencode/opencode.json` beside an `opencode.jsonc` | `AGENTS.md` |
 | Pi 1.0+ | `.pi/mcp.json` with direct tool exposure | `AGENTS.md`, or `AGENTS.override.md` when present |
 | Cursor 3.x | `.cursor/mcp.json`, plus `.cursor/hooks.json` and `.cursor/cli.json` | `AGENTS.md` |
+| Antigravity | `.agents/mcp_config.json`, plus `.agents/hooks.json` | `AGENTS.md` |
 
 The guidance is a managed section between `oko:search` markers. Existing
 unrelated settings, comments, and instructions are preserved. Re-running setup
@@ -150,6 +152,16 @@ search itself. Other servers, hooks and permissions in these files are kept;
 of the user's own named `oko.mdc` is never overwritten. A newly created
 `.cursor/mcp.json` or `.cursor/hooks.json` is gitignored; the rule and
 `.cursor/cli.json` name no machine paths and are left shareable.
+
+Antigravity setup writes `.agents/mcp_config.json` (the connection, with the
+search tool shown to the model at once) and `.agents/hooks.json` (a
+`PreInvocation` hook running `oko hook antigravity-prompt`). Antigravity runs that
+hook before every model call; Oko answers only the first call of each prompt, and
+no subagent's. Like Cursor's, it answers from its own Oko process and waits at
+most 15 seconds. Tested with the app 2.43.1 and `agy` 1.6.2. The app ignores a project's hooks and
+tools until you trust its folder. Other servers and hooks in these files are
+kept; `--no-prefetch` and `--no-hooks` remove only setup's own hook. A file setup
+created is gitignored.
 
 For setup with no ranking model (keyword order, no network request) use
 `oko setup --no-jev`. Use `--no-instructions` to leave

@@ -21,7 +21,7 @@ Every Oko command, with the help text the tool itself prints. This page is gener
 ## oko
 
 ```text
-Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY] [--no-jev]
+Usage: oko setup [--client codex|claude|opencode|pi|cursor|antigravity|all] [--root DIRECTORY] [--no-jev]
        oko upgrade
        oko mcp [--root DIRECTORY] [--no-jev]
        oko auth login|status|logout
@@ -44,7 +44,7 @@ oko ranker jev uses TypeSafe's hosted Jev instead, which needs a key: oko auth l
 ## oko setup
 
 ```text
-Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY]
+Usage: oko setup [--client codex|claude|opencode|pi|cursor|antigravity|all] [--root DIRECTORY]
                  [--no-jev] [--no-instructions] [--no-hooks] [--no-prefetch]
                  [--install-dir DIRECTORY] [--quiet]
 
@@ -56,11 +56,12 @@ Installs a stable copy, checks MCP, then connects each tool:
   opencode  updates opencode.json (OpenCode 1 and 2)
   pi        updates .pi/mcp.json (Pi 1.0+)
   cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json
+  antigravity  updates .agents/mcp_config.json and .agents/hooks.json
 Adds a managed search section to the instructions each tool reads (AGENTS.md,
 and CLAUDE.md for Claude Code) unless --no-instructions is set.
 For Claude Code it also adds hooks and a permission rule in
 .claude/settings.local.json so the agent and its subagents know Oko is loaded.
-For all five it adds a prompt hook through which Oko answers a code question
+For all six it adds a prompt hook through which Oko answers a code question
 before the agent's first turn (--no-prefetch skips that one; --no-hooks skips
 every hook).
 --no-jev sets up local-only search without credentials or network calls.

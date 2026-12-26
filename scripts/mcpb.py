@@ -29,7 +29,7 @@ LONG_DESCRIPTION = '\n\n'.join([
     '[Lupa](https://huggingface.co/bartlomein/lupa-68m), its free local reranker (about 1 GB, once).',
     'It works in Claude chats and Code chats. For Code chats, it adds a setting to '
     '`.claude/settings.local.json` in each folder you pick.',
-    'Using Claude Code in a terminal, Codex, Cursor, OpenCode or Pi? '
+    'Using Claude Code in a terminal, Codex, Cursor, OpenCode, Pi or Antigravity? '
     '[Install Oko there instead](https://github.com/bartlomein/oko#readme).',
 ])
 ICON = Path(__file__).resolve().parents[1] / 'docs/images/oko-icon.png'

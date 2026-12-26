@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{env, fs::File, io::Read, path::Path, time::Instant};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko lupa install|start|stop|status|idle [MINUTES|never]\n       oko ranker [lupa|jev|clef|clef-2|clef-flash|openai|gemini]\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nEach command explains itself: oko setup --help, oko lupa --help, and so on.\nLupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.\noko ranker jev uses TypeSafe's hosted Jev instead, which needs a key: oko auth login, TYPESAFE_API_KEY or .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|antigravity|all] [--root DIRECTORY] [--no-jev]\n       oko upgrade\n       oko mcp [--root DIRECTORY] [--no-jev]\n       oko auth login|status|logout\n       oko lupa install|start|stop|status|idle [MINUTES|never]\n       oko ranker [lupa|jev|clef|clef-2|clef-flash|openai|gemini]\n       oko ask [--deep [--max-steps N]] [--intent implementation|explanation|general|callers] [--json] [--no-jev] \"question\"\n       oko rank --input items.json [--intent general|implementation|explanation] [--json] [--no-jev] \"question\"\n       oko stats [--days N] [--json]\n       oko benchmark --repo /path/to/repository [--repeats 1]\n       oko benchmark-items [--repeats 1]\n\nEach command explains itself: oko setup --help, oko lupa --help, and so on.\nLupa, a model on this computer, ranks the results: oko lupa install (once), no key needed.\noko ranker jev uses TypeSafe's hosted Jev instead, which needs a key: oko auth login, TYPESAFE_API_KEY or .env.\n--intent defaults to implementation for ask, general for rank.\n--deep lets Jev choose further searches and reads; --max-steps optionally caps local actions.\n--no-jev skips intent-based reranking and uses lexical code search or preserves supplied item order.";
 
 #[derive(Debug, PartialEq)]
 struct Arguments {
@@ -1130,6 +1130,9 @@ fn run() -> Result<()> {
         oko::lupa::autostart();
         if args.get(1).is_some_and(|arg| arg == "cursor-prompt") {
             return mcp::cursor_prompt(&args[2..], &cwd);
+        }
+        if args.get(1).is_some_and(|arg| arg == "antigravity-prompt") {
+            return mcp::antigravity_prompt(&args[2..], &cwd);
         }
         return hook::run(&args[1..]);
     }

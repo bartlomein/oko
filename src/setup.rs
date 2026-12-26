@@ -1,4 +1,5 @@
-//! Project-scoped setup for Codex, Claude Code, OpenCode, Pi and Cursor. Never writes
+//! Project-scoped setup for Codex, Claude Code, OpenCode, Pi, Cursor
+//! and Antigravity. Never writes
 //! credentials to configuration files.
 use anyhow::{Context, Result, bail};
 use rmcp::ServiceExt;
@@ -11,7 +12,7 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, Table, value};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY]\n                 [--no-jev] [--no-instructions] [--no-hooks] [--no-prefetch]\n                 [--install-dir DIRECTORY] [--quiet]\n\nSet up Oko in the chosen project (default: current directory) for one or more\ncoding tools (default: codex; separate several with commas, or use all).\nInstalls a stable copy, checks MCP, then connects each tool:\n  codex     updates .codex/config.toml\n  claude    runs `claude mcp add-json --scope local` (needs the claude command)\n  opencode  updates opencode.json (OpenCode 1 and 2)\n  pi        updates .pi/mcp.json (Pi 1.0+)\n  cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json\nAdds a managed search section to the instructions each tool reads (AGENTS.md,\nand CLAUDE.md for Claude Code) unless --no-instructions is set.\nFor Claude Code it also adds hooks and a permission rule in\n.claude/settings.local.json so the agent and its subagents know Oko is loaded.\nFor all five it adds a prompt hook through which Oko answers a code question\nbefore the agent's first turn (--no-prefetch skips that one; --no-hooks skips\nevery hook).\n--no-jev sets up local-only search without credentials or network calls.\n--install-dir overrides the per-user application bin directory; `oko upgrade`\nrefreshes every project set up with the copy there.\n--quiet prints only errors.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|antigravity|all] [--root DIRECTORY]\n                 [--no-jev] [--no-instructions] [--no-hooks] [--no-prefetch]\n                 [--install-dir DIRECTORY] [--quiet]\n\nSet up Oko in the chosen project (default: current directory) for one or more\ncoding tools (default: codex; separate several with commas, or use all).\nInstalls a stable copy, checks MCP, then connects each tool:\n  codex     updates .codex/config.toml\n  claude    runs `claude mcp add-json --scope local` (needs the claude command)\n  opencode  updates opencode.json (OpenCode 1 and 2)\n  pi        updates .pi/mcp.json (Pi 1.0+)\n  cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json\n  antigravity  updates .agents/mcp_config.json and .agents/hooks.json\nAdds a managed search section to the instructions each tool reads (AGENTS.md,\nand CLAUDE.md for Claude Code) unless --no-instructions is set.\nFor Claude Code it also adds hooks and a permission rule in\n.claude/settings.local.json so the agent and its subagents know Oko is loaded.\nFor all six it adds a prompt hook through which Oko answers a code question\nbefore the agent's first turn (--no-prefetch skips that one; --no-hooks skips\nevery hook).\n--no-jev sets up local-only search without credentials or network calls.\n--install-dir overrides the per-user application bin directory; `oko upgrade`\nrefreshes every project set up with the copy there.\n--quiet prints only errors.";
 const MANAGED: &str = "# Managed by oko setup";
 const START: &str = "<!-- oko:search:start -->";
 const END: &str = "<!-- oko:search:end -->";
@@ -59,14 +60,16 @@ enum Client {
     OpenCode,
     Pi,
     Cursor,
+    Antigravity,
 }
 impl Client {
-    const ALL: [Client; 5] = [
+    const ALL: [Client; 6] = [
         Client::Codex,
         Client::Claude,
         Client::OpenCode,
         Client::Pi,
         Client::Cursor,
+        Client::Antigravity,
     ];
     /// The `--client` name.
     fn arg(self) -> &'static str {
@@ -76,6 +79,7 @@ impl Client {
             Client::OpenCode => "opencode",
             Client::Pi => "pi",
             Client::Cursor => "cursor",
+            Client::Antigravity => "antigravity",
         }
     }
     fn name(self) -> &'static str {
@@ -85,6 +89,7 @@ impl Client {
             Client::OpenCode => "OpenCode",
             Client::Pi => "Pi",
             Client::Cursor => "Cursor",
+            Client::Antigravity => "Antigravity",
         }
     }
 }
@@ -97,6 +102,7 @@ fn clients(list: &str) -> Result<Vec<Client>> {
             "opencode" => &Client::ALL[2..3],
             "pi" => &Client::ALL[3..4],
             "cursor" => &Client::ALL[4..5],
+            "antigravity" => &Client::ALL[5..6],
             "all" => &Client::ALL[..],
             _ => bail!("Unknown --client {name:?}.\n{USAGE}"),
         };
@@ -700,9 +706,12 @@ When an \"Oko answer for this prompt\" block is in your context, it is current r
 line numbers. If it answers the question, answer from it directly, without re-reading or re-checking
 those files. For anything it does not show, use your own grep and file reads.
 ";
-/// Cursor's MCP connection. The app and the Cursor CLI both read
-/// `.cursor/mcp.json`; other servers in it are kept.
-fn cursor_config(
+/// The MCP connection in a file that lists servers under `mcpServers`, as
+/// Cursor's `.cursor/mcp.json` and Antigravity's `.agents/mcp_config.json` do.
+/// Other servers in it are kept.
+fn mcp_servers(
+    file: &str,
+    client: Client,
     original: &str,
     exe: &Path,
     root: &Path,
@@ -714,16 +723,16 @@ fn cursor_config(
         json!({})
     } else {
         serde_json::from_str(original)
-            .context(".cursor/mcp.json must be valid JSON; nothing was overwritten")?
+            .with_context(|| format!("{file} must be valid JSON; nothing was overwritten"))?
     };
     let mut doc = before.clone();
     let servers = doc
         .as_object_mut()
-        .context(".cursor/mcp.json must hold an object")?
+        .with_context(|| format!("{file} must hold an object"))?
         .entry("mcpServers")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .context("Cursor mcpServers must be an object")?;
+        .with_context(|| format!("{} mcpServers must be an object", client.name()))?;
     if let Some(existing) = servers.get("oko")
         && !existing
             .get("command")
@@ -740,14 +749,14 @@ fn cursor_config(
             })
     {
         bail!(
-            "An Oko MCP entry already exists in .cursor/mcp.json and was not created by setup. Rename or remove it before continuing."
+            "An Oko MCP entry already exists in {file} and was not created by setup. Rename or remove it before continuing."
         );
     }
     let server = servers
         .entry("oko")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .context("Cursor Oko entry must be an object")?;
+        .with_context(|| format!("{} Oko entry must be an object", client.name()))?;
     server.insert(
         "command".into(),
         json!(exe.to_str().context("Executable path must be UTF-8")?),
@@ -757,7 +766,7 @@ fn cursor_config(
         .entry("env")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .context("Cursor Oko env must be an object")?
+        .with_context(|| format!("{} Oko env must be an object", client.name()))?
         .insert(
             "OKO_RIPGREP".into(),
             json!(rg.to_str().context("ripgrep path must be UTF-8")?),
@@ -766,6 +775,60 @@ fn cursor_config(
         return Ok(original.into());
     }
     Ok(serde_json::to_string_pretty(&doc)? + "\n")
+}
+/// Antigravity's hooks file with Oko's named group in it: PreInvocation runs
+/// before every model call, and `oko hook antigravity-prompt` answers the first
+/// one of each prompt. Other groups are kept. `None` when nothing changes.
+fn antigravity_hooks(
+    original: &str,
+    exe: &Path,
+    root: &Path,
+    offline: bool,
+    prefetch: bool,
+) -> Result<Option<String>> {
+    use serde_json::{Value, json};
+    let before: Value = if original.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(original)
+            .context(".agents/hooks.json must be valid JSON; nothing was overwritten")?
+    };
+    let mut doc = before.clone();
+    let groups = doc
+        .as_object_mut()
+        .context(".agents/hooks.json must hold an object")?;
+    let ours = |group: &Value| {
+        group["PreInvocation"]
+            .as_array()
+            .is_some_and(|hooks| hooks.iter().all(installed_by_setup))
+    };
+    if groups.get("oko").is_some_and(|group| !ours(group)) {
+        bail!(
+            "A hook named oko already exists in .agents/hooks.json and was not created by setup. Rename or remove it, or run setup with --no-prefetch."
+        );
+    }
+    if prefetch {
+        let command = prompt_command("antigravity-prompt", exe, root, offline)?;
+        groups.insert(
+            "oko".into(),
+            json!({"PreInvocation": [{"type": "command", "command": command, "timeout": 15}]}),
+        );
+    } else {
+        groups.remove("oko");
+    }
+    if doc == before {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string_pretty(&doc)? + "\n"))
+}
+/// The command of a prompt hook for a tool that runs one per prompt.
+fn prompt_command(event: &str, exe: &Path, root: &Path, offline: bool) -> Result<String> {
+    Ok(format!(
+        "{} hook {event} --root {}{}",
+        shell_word(exe.to_str().context("Executable path must be UTF-8")?),
+        shell_word(root.to_str().context("Project path must be UTF-8")?),
+        if offline { " --no-jev" } else { "" }
+    ))
 }
 /// Cursor's prompt hook. The app gives `additional_context` from a
 /// beforeSubmitPrompt hook to the model before its first turn, though Cursor's
@@ -804,14 +867,7 @@ fn cursor_hooks(
         .context("Cursor beforeSubmitPrompt hooks must be a list")?;
     entries.retain(|entry| !runs_oko_hook(entry["command"].as_str().unwrap_or("")));
     if prefetch {
-        let mut command = format!(
-            "{} hook cursor-prompt --root {}",
-            shell_word(exe.to_str().context("Executable path must be UTF-8")?),
-            shell_word(root.to_str().context("Project path must be UTF-8")?)
-        );
-        if offline {
-            command.push_str(" --no-jev");
-        }
+        let command = prompt_command("cursor-prompt", exe, root, offline)?;
         entries.push(json!({"command": command, "timeout": 15}));
     }
     if entries.is_empty() {
@@ -1293,6 +1349,11 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
     } else {
         false
     };
+    let shared_antigravity = if wants(Client::Antigravity) {
+        antigravity_edits(&target, &mut plan)?
+    } else {
+        false
+    };
     let claude = if wants(Client::Claude) {
         let claude = Claude::find(&options.root)?;
         let replace = claude.existing()?;
@@ -1351,6 +1412,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
         &executable,
         shared_pi,
         shared_cursor,
+        shared_antigravity,
         shared_opencode,
     );
     Ok(())
@@ -1542,6 +1604,12 @@ fn refuse_redirected_dirs(options: &Options) -> Result<()> {
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
         bail!("Project .cursor must be a real directory");
+    }
+    if wants(Client::Antigravity)
+        && let Ok(meta) = fs::symlink_metadata(options.root.join(".agents"))
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        bail!("Project .agents must be a real directory");
     }
     for (client, dirs) in [
         (Client::Pi, [".pi", ".pi/extensions"]),
@@ -1752,7 +1820,9 @@ fn cursor_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
     let mut shared_cursor = false;
     let path = options.root.join(".cursor/mcp.json");
     let before = text(&path)?;
-    let after = cursor_config(
+    let after = mcp_servers(
+        ".cursor/mcp.json",
+        Client::Cursor,
         before.as_deref().unwrap_or(""),
         target.executable,
         &options.root,
@@ -1826,6 +1896,67 @@ fn cursor_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
     });
     Ok(shared_cursor)
 }
+/// Plans the Antigravity edits: mcp_config.json and hooks.json under .agents.
+/// Returns whether one that was already there is changed.
+fn antigravity_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
+    let options = target.options;
+    let path = options.root.join(".agents/mcp_config.json");
+    let before = text(&path)?;
+    let after = mcp_servers(
+        ".agents/mcp_config.json",
+        Client::Antigravity,
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        &options.root,
+        target.rg,
+        options.offline,
+    )?;
+    // Otherwise the agent sees only the tool's name until it reads a file.
+    let mut doc: serde_json::Value = serde_json::from_str(&after)?;
+    let search = &mut doc["mcpServers"]["oko"]["tools"]["search"]["eager"];
+    let after = if *search == true {
+        after
+    } else {
+        *search = true.into();
+        serde_json::to_string_pretty(&doc)? + "\n"
+    };
+    let mut shared = before.as_ref().is_some_and(|before| *before != after);
+    if before.is_none() {
+        plan.ignored.push((
+            "/.agents/mcp_config.json",
+            "# Oko: machine-local Antigravity connection",
+        ));
+    }
+    plan.edits.push(Edit {
+        path,
+        before,
+        after,
+    });
+    let path = options.root.join(".agents/hooks.json");
+    let before = text(&path)?;
+    if let Some(after) = antigravity_hooks(
+        before.as_deref().unwrap_or(""),
+        target.executable,
+        &options.root,
+        options.offline,
+        options.hooks && options.prefetch,
+    )? {
+        if before.is_none() {
+            plan.ignored.push((
+                "/.agents/hooks.json",
+                "# Oko: machine-local prompt hook for Antigravity",
+            ));
+        } else {
+            shared = true;
+        }
+        plan.edits.push(Edit {
+            path,
+            before,
+            after,
+        });
+    }
+    Ok(shared)
+}
 /// Plans the Claude Code edit: hooks and the permission rule in
 /// .claude/settings.local.json.
 fn claude_settings_edit(target: &Target, plan: &mut Plan) -> Result<()> {
@@ -1851,7 +1982,7 @@ fn claude_settings_edit(target: &Target, plan: &mut Plan) -> Result<()> {
 /// Plans the managed search section in each instruction file the chosen
 /// clients read, one edit per distinct file.
 fn instruction_edits(options: &Options, edits: &mut Vec<Edit>) -> Result<()> {
-    // Codex, OpenCode, Pi and Cursor read AGENTS.md; Claude Code reads CLAUDE.md, which
+    // Codex, OpenCode, Pi, Cursor and Antigravity read AGENTS.md; Claude Code reads CLAUDE.md, which
     // may itself import AGENTS.md.
     let agents = options.root.join("AGENTS.md");
     let mut paths = Vec::new();
@@ -1919,6 +2050,7 @@ fn print_summary(
     executable: &Path,
     shared_pi: bool,
     shared_cursor: bool,
+    shared_antigravity: bool,
     shared_opencode: bool,
 ) {
     println!(
@@ -1939,6 +2071,8 @@ fn print_summary(
                     "OpenCode project configuration saved, with Oko's prompt hook in .opencode/plugins/. Start a new session and ask it a code question. `opencode mcp list` shows the connection; OpenCode 2 may need a second try while it starts.",
                 Client::Cursor =>
                     "Cursor project configuration saved in .cursor/: the MCP connection, Oko's prompt hook with its rule in .cursor/rules/oko.mdc, and a permission that lets the Cursor CLI run Oko's search. Cursor adds project servers switched off: open the project in Cursor, go to Customize > MCPs, click oko and turn it on, then start a new chat.",
+                Client::Antigravity =>
+                    "Antigravity project configuration saved in .agents/: the MCP connection and Oko's prompt hook, for the app and the agy command. Open this project in Antigravity, trust the folder if it asks, and start a new chat.",
             }
         );
     }
@@ -1955,6 +2089,11 @@ fn print_summary(
     if shared_cursor {
         println!(
             ".cursor/mcp.json or .cursor/hooks.json already existed, so it was not added to .gitignore; it now holds paths for this machine. Keep that change out of shared commits."
+        );
+    }
+    if shared_antigravity {
+        println!(
+            ".agents/mcp_config.json or .agents/hooks.json already existed, so it was not added to .gitignore; it now holds paths for this machine. Keep that change out of shared commits."
         );
     }
     if shared_opencode {

@@ -1561,6 +1561,129 @@ fn cursor_setup_connects_hooks_and_permits_oko_beside_the_users_own() {
 }
 
 #[test]
+fn antigravity_setup_connects_and_answers_the_first_call_of_each_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("my project");
+    let install = temp.path().join("bin");
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/shipping.rs"),
+        "/// Picks the depot for a parcel.\npub fn dispatch_parcel_to_depot(postcode: &str) -> &'static str {\n    if postcode.starts_with(\"ZX\") { \"north\" } else { \"south\" }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".agents/hooks.json"),
+        r#"{"mine":{"PreInvocation":[{"command":"./mine.sh"}]}}"#,
+    )
+    .unwrap();
+    let args = ["--no-jev", "--client", "antigravity"];
+    assert_ok(&setup(executable(), &root, &install, &args));
+    let read = |file: &str| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(root.join(file)).unwrap()).unwrap()
+    };
+    let oko = &read(".agents/mcp_config.json")["mcpServers"]["oko"];
+    assert_eq!(
+        oko["args"],
+        serde_json::json!(["mcp", "--root", root.canonicalize().unwrap(), "--no-jev"])
+    );
+    assert_eq!(oko["tools"]["search"]["eager"], true);
+    let hooks = read(".agents/hooks.json");
+    assert_eq!(hooks["mine"]["PreInvocation"][0]["command"], "./mine.sh");
+    let command = hooks["oko"]["PreInvocation"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        fs::read_to_string(root.join("AGENTS.md"))
+            .unwrap()
+            .contains("oko:search:start")
+    );
+    let ignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert!(ignore.contains("/.agents/mcp_config.json"));
+    assert!(!ignore.contains("/.agents/hooks.json"), "it was the user's");
+
+    let event = |call: u64, chat: &str, prompt: &str| {
+        serde_json::json!({
+            "hookEventName": "PreInvocation", "invocationNum": call, "lastUserInput": prompt,
+            "conversationId": chat, "rootConversationId": "c1",
+        })
+    };
+    let question = "Where is dispatch_parcel_to_depot defined?";
+    let answered = run_cursor_hook(command, &root, event(0, "c1", question));
+    let context = answered["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.starts_with("Oko answer for this prompt."),
+        "{context}"
+    );
+    assert!(
+        context.contains("pub fn dispatch_parcel_to_depot"),
+        "{context}"
+    );
+    for quiet in [
+        event(1, "c1", question),
+        event(0, "a subagent", question),
+        event(0, "c1", "thanks!"),
+        serde_json::json!({}),
+    ] {
+        assert_eq!(
+            run_cursor_hook(command, &root, quiet),
+            serde_json::json!({})
+        );
+    }
+
+    // Repeatable; turned off, only setup's own hook goes.
+    let files = [".agents/mcp_config.json", ".agents/hooks.json"];
+    let before = files.map(|file| fs::read_to_string(root.join(file)).unwrap());
+    assert_ok(&setup(executable(), &root, &install, &args));
+    assert_eq!(
+        files.map(|file| fs::read_to_string(root.join(file)).unwrap()),
+        before
+    );
+    assert_ok(&setup(
+        executable(),
+        &root,
+        &install,
+        &["--no-jev", "--client", "antigravity", "--no-prefetch"],
+    ));
+    assert_eq!(
+        read(".agents/hooks.json"),
+        serde_json::json!({"mine": {"PreInvocation": [{"command": "./mine.sh"}]}})
+    );
+}
+
+#[test]
+fn antigravity_setup_leaves_invalid_or_foreign_config_alone() {
+    for (file, original) in [
+        (".agents/mcp_config.json", "{broken"),
+        (
+            ".agents/mcp_config.json",
+            r#"{"mcpServers":{"oko":{"command":"custom"}}}"#,
+        ),
+        (".agents/hooks.json", "[]"),
+        (
+            ".agents/hooks.json",
+            r#"{"oko":{"PreInvocation":[{"command":"./mine.sh"}]}}"#,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        fs::write(root.join(file), original).unwrap();
+        let result = setup(
+            executable(),
+            &root,
+            &temp.path().join("bin"),
+            &["--no-jev", "--client", "antigravity"],
+        );
+        assert!(!result.status.success(), "{file}: {original}");
+        assert_eq!(fs::read_to_string(root.join(file)).unwrap(), original);
+        assert!(!root.join("AGENTS.md").exists());
+    }
+}
+
+#[test]
 fn cursor_setup_leaves_invalid_or_foreign_config_alone() {
     for (file, original) in [
         (".cursor/mcp.json", "{broken"),

@@ -37,7 +37,10 @@ pub fn max_context_chars(client: &str) -> usize {
 pub fn client_session(value: &str) -> (&str, &str) {
     match value.split_once(':') {
         Some((client, session))
-            if matches!(client, "claude" | "codex" | "opencode" | "pi" | "cursor") =>
+            if matches!(
+                client,
+                "claude" | "codex" | "opencode" | "pi" | "cursor" | "antigravity"
+            ) =>
         {
             (client, session)
         }

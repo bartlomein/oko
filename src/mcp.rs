@@ -2845,36 +2845,54 @@ pub fn run(args: &[String], cwd: &Path) -> Result<()> {
         })
 }
 
-/// Cursor's beforeSubmitPrompt hook: the prompt answered before the agent's
-/// first turn, as Cursor hook JSON on stdout. Cursor runs a command for each
-/// prompt rather than calling its MCP server, so the answer comes from a
-/// server of this process's own over the on-disk index cache. The prompt is
-/// never blocked: anything that goes wrong lets it through unanswered.
-pub fn cursor_prompt(args: &[String], cwd: &Path) -> Result<()> {
-    let _span = diagnostics::span("cursor.prompt", || json!({"cwd": cwd}));
+/// The event a prompt hook reads from stdin.
+fn hook_event() -> Value {
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(
         &mut std::io::Read::take(std::io::stdin(), 1 << 20),
         &mut input,
     );
-    let context = workspace(args, cwd).ok().and_then(|(roots, offline)| {
-        let event: Value = serde_json::from_str(&input).ok()?;
-        diagnostics::event("cursor.input", || {
-            json!({"prompt": event["prompt"],
-            "conversationId": event["conversation_id"]})
-        });
-        let search = serde_json::from_value(json!({
-            "question": event["prompt"].as_str()?,
-            "prefetch": format!("cursor:{}", event["conversation_id"].as_str().unwrap_or("")),
-        }))
-        .ok()?;
-        let result =
-            serde_json::to_value(OkoServer::for_roots(roots, offline).prefetch(search, &|| false))
-                .ok()?;
-        let hook: Value = serde_json::from_str(result["content"][0]["text"].as_str()?).ok()?;
-        hook["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .map(str::to_owned)
+    serde_json::from_str(&input).unwrap_or_default()
+}
+
+/// What Oko finds for a prompt, for a tool that runs a command for each one
+/// rather than calling its MCP server: the answer comes from a server of this
+/// process's own over the on-disk index cache.
+fn prompt_context(
+    args: &[String],
+    cwd: &Path,
+    client: &str,
+    prompt: &str,
+    session: &str,
+) -> Option<String> {
+    let (roots, offline) = workspace(args, cwd).ok()?;
+    let search = serde_json::from_value(json!({
+        "question": prompt,
+        "prefetch": format!("{client}:{session}"),
+    }))
+    .ok()?;
+    let result =
+        serde_json::to_value(OkoServer::for_roots(roots, offline).prefetch(search, &|| false))
+            .ok()?;
+    let hook: Value = serde_json::from_str(result["content"][0]["text"].as_str()?).ok()?;
+    hook["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Cursor's beforeSubmitPrompt hook: the prompt answered before the agent's
+/// first turn, as Cursor hook JSON on stdout. The prompt is never blocked:
+/// anything that goes wrong lets it through unanswered.
+pub fn cursor_prompt(args: &[String], cwd: &Path) -> Result<()> {
+    let _span = diagnostics::span("cursor.prompt", || json!({"cwd": cwd}));
+    let event = hook_event();
+    diagnostics::event("cursor.input", || {
+        json!({"prompt": event["prompt"],
+        "conversationId": event["conversation_id"]})
+    });
+    let context = event["prompt"].as_str().and_then(|prompt| {
+        let session = event["conversation_id"].as_str().unwrap_or("");
+        prompt_context(args, cwd, "cursor", prompt, session)
     });
     let mut answer = json!({"continue": true});
     if let Some(context) = context {
@@ -2886,6 +2904,29 @@ pub fn cursor_prompt(args: &[String], cwd: &Path) -> Result<()> {
         "stdout": format!("{answer}\n"), "hasContext": answer.get("additional_context").is_some(),
         "clientConsumptionObserved": false})
     });
+    Ok(())
+}
+
+/// Antigravity's PreInvocation hook, which runs before every model call: the
+/// prompt is answered at the first call of its turn, as a system message.
+/// Later calls and subagents, whose input is no prompt of the user's, get
+/// nothing. It never blocks: anything that goes wrong prints `{}`.
+pub fn antigravity_prompt(args: &[String], cwd: &Path) -> Result<()> {
+    let event = hook_event();
+    let session = event["conversationId"].as_str().unwrap_or("");
+    let first = event["invocationNum"] == 0
+        && event["rootConversationId"]
+            .as_str()
+            .is_none_or(|root| root == session);
+    let answer = event["lastUserInput"]
+        .as_str()
+        .filter(|_| first)
+        .and_then(|prompt| prompt_context(args, cwd, "antigravity", prompt, session))
+        .map_or_else(
+            || json!({}),
+            |context| json!({"injectSteps": [{"systemMessage": {"systemMessage": context}}]}),
+        );
+    println!("{answer}");
     Ok(())
 }
 
