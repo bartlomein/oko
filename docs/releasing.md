@@ -60,7 +60,7 @@ See [GitHub's immutable releases documentation](https://docs.github.com/en/code-
 
 ## Platform and distribution limits
 
-- Apple Silicon runs on `macos-14`; Intel runs on `macos-15-intel`.
+- Apple Silicon runs on `macos-15`; Intel runs on `macos-15-intel`.
 - Linux x64 and ARM64 use Ubuntu 22.04 native runners. The Oko binaries target
   glibc 2.35+; the bundled ripgrep uses the upstream musl build. These archives
   do not promise compatibility with Alpine or older glibc distributions.
