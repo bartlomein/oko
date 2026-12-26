@@ -712,7 +712,7 @@ fn rust_file<'a>(corpus: &'a [Chunk], path: &str) -> Option<RustFile<'a>> {
         .ok()?;
     let started = std::time::Instant::now();
     let mut cancel =
-        |_: &tree_sitter::ParseState| started.elapsed() > std::time::Duration::from_millis(50);
+        |_: &tree_sitter::ParseState| started.elapsed() > crate::context::step_budget(50);
     let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
     let tree = parser.parse_with_options(
         &mut read,

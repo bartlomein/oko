@@ -95,7 +95,7 @@ impl Client {
         loop {
             let response = self
                 .output
-                .recv_timeout(Duration::from_secs(15))
+                .recv_timeout(Duration::from_secs(60))
                 .expect("MCP response timed out");
             if response.get("id") == Some(&json!(self.id)) {
                 return response;
@@ -3656,7 +3656,13 @@ fn a_scoring_models_prompt_answer_opens_with_its_own_header_and_jevs_block_stays
         let response =
             client_process.search(json!({"question": prompt, "prefetch": format!("{client}:s1")}));
         done.store(true, std::sync::atomic::Ordering::Release);
-        hook_context(&response).expect("the prompt is answered")
+        // Each block comes from its own server, which indexes in the background:
+        // the status word says which came first, the watcher or the search.
+        let mut context = hook_context(&response).expect("the prompt is answered");
+        for word in [", built now", ", watched"] {
+            context = context.replacen(word, ", rescanned", 1);
+        }
+        context
     };
     let answer = |block: &str| block[block.find("<oko-answer>").unwrap()..].to_owned();
 

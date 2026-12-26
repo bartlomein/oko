@@ -2,11 +2,12 @@
 //!
 //! Parsing establishes syntax, not runtime types. Relationships require a local
 //! binding or an explicit import whose target is unambiguous in this snapshot.
+use crate::context::step_budget;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tree_sitter::{Node, ParseOptions, Parser};
 
 const MAX_FACTS: usize = 32_768;
@@ -233,7 +234,7 @@ pub(crate) fn comment_only_lines(
     let mut parser = Parser::new();
     parser.set_language(&language.grammar()).ok()?;
     let began = Instant::now();
-    let mut cancel = |_: &tree_sitter::ParseState| began.elapsed() > Duration::from_millis(40);
+    let mut cancel = |_: &tree_sitter::ParseState| began.elapsed() > step_budget(40);
     let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
     let tree = parser.parse_with_options(
         &mut read,
@@ -247,7 +248,7 @@ pub(crate) fn comment_only_lines(
     let mut result = std::collections::BTreeSet::new();
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if began.elapsed() > Duration::from_millis(50) {
+        if began.elapsed() > step_budget(50) {
             return None;
         }
         if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
@@ -286,7 +287,7 @@ pub(crate) fn mask_static_imports(path: &str, text: &str) -> Option<String> {
     let mut parser = Parser::new();
     parser.set_language(&language.grammar()).ok()?;
     let started = Instant::now();
-    let mut cancel = |_: &tree_sitter::ParseState| started.elapsed() > Duration::from_millis(10);
+    let mut cancel = |_: &tree_sitter::ParseState| started.elapsed() > step_budget(10);
     let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
     let tree = parser.parse_with_options(
         &mut read,
@@ -341,7 +342,7 @@ impl NavigationPreparer {
         let started = Instant::now();
         // 250 ms per 256 KiB: a big file gets proportionally longer before the
         // parse is abandoned, so a slow machine does not silently lose it.
-        let budget = Duration::from_millis(250 * text.len().div_ceil(256 * 1024).max(1) as u64);
+        let budget = step_budget(250 * text.len().div_ceil(256 * 1024).max(1) as u64);
         let mut cancel = |_: &tree_sitter::ParseState| started.elapsed() > budget;
         let mut read = |offset: usize, _: tree_sitter::Point| &text.as_bytes()[offset..];
         let Some(tree) = parser.parse_with_options(
