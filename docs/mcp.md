@@ -9,7 +9,7 @@ From the project you want to search, run your Oko executable with `setup`:
 ```sh
 oko setup                          # Codex (the default)
 oko setup --client claude          # Claude Code
-oko setup --client opencode        # OpenCode 1.x
+oko setup --client opencode        # OpenCode 1 and 2
 oko setup --client pi              # Pi 1.0+
 oko setup --client cursor          # Cursor 3.x
 oko setup --client claude,opencode # several, or: --client all
@@ -42,7 +42,7 @@ What setup connects depends on the tool:
 | --- | --- | --- |
 | Codex | `.codex/config.toml` in the project | `AGENTS.md`, or `AGENTS.override.md` when present |
 | Claude Code | `claude mcp add-json --scope local` with `alwaysLoad`, stored by Claude Code for you and this project | `CLAUDE.md`, the file it links to inside the project, or `AGENTS.md` when `CLAUDE.md` imports `@AGENTS.md` |
-| OpenCode 1.x | `opencode.json` in the project | `AGENTS.md` |
+| OpenCode 1 and 2 | `opencode.json` in the project, or `.opencode/opencode.json` beside an `opencode.jsonc` | `AGENTS.md` |
 | Pi 1.0+ | `.pi/mcp.json` with direct tool exposure | `AGENTS.md`, or `AGENTS.override.md` when present |
 | Cursor 3.x | `.cursor/mcp.json`, plus `.cursor/hooks.json` and `.cursor/cli.json` | `AGENTS.md` |
 
@@ -53,8 +53,10 @@ not created by setup is left untouched and reported as a conflict.
 
 Claude Code setup needs the `claude` command on PATH (or its path in
 `OKO_CLAUDE`). OpenCode setup rewrites `opencode.json` as formatted JSON when it
-adds the entry; it does not edit `opencode.jsonc`, a file with comments, or the
-v2 `mcp.servers` layout, and says so without changing anything. A new
+adds the entry, under `mcp` or, where the file already uses OpenCode 2's
+`mcp.servers`, there. It never edits `opencode.jsonc`, which may hold comments: the
+entry then goes in `.opencode/opencode.json`, which OpenCode also reads. An
+`opencode.json` with comments is refused without changing anything. A new
 `opencode.json` is added to `.gitignore`. One that already existed is not, since
 it may be shared: it now holds this machine’s paths, so keep that change out of
 shared commits.
@@ -107,7 +109,8 @@ after setup shows **Hooks need review**, where **Trust all and continue** (or
 `/hooks` later) approves it once per project. OpenCode has no prompt
 hook in its configuration, so setup writes a small plugin,
 `.opencode/plugins/oko-prefetch.js` (gitignored), that keeps one Oko process of its
-own and gives up after 5 seconds; it also answers subagents' tasks. `--no-prefetch`
+own and gives up after 5 seconds; it also answers subagents' tasks. The plugin
+serves OpenCode 2 and OpenCode 1 from 1.18.29. `--no-prefetch`
 leaves the hook or plugin out; `--no-hooks` skips every hook.
 
 Pi setup writes `.pi/mcp.json` and, by default, a managed

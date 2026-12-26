@@ -17,7 +17,7 @@ HTTP server to deploy. Oko exposes one tool, `search`.
 cd /path/to/your/project
 oko setup                     # Codex
 oko setup --client claude     # Claude Code
-oko setup --client opencode   # OpenCode 1.x
+oko setup --client opencode   # OpenCode 1 and 2
 oko setup --client pi         # Pi 1.0+
 oko setup --client cursor     # Cursor 3.x
 oko setup --client all
@@ -63,11 +63,15 @@ Merge this entry into your project’s `opencode.json` (preserve existing settin
 }
 ```
 
-Start a new OpenCode session and check the connection with `opencode mcp list`.
+Start a new OpenCode session and check the connection with `opencode mcp list`
+(OpenCode 2 may show nothing until its background server has started; run it again).
 Keep machine-specific configuration out of shared commits.
 This example follows the [OpenCode MCP guide](https://opencode.ai/docs/mcp-servers/).
-If you use OpenCode v2, its [v2 configuration](https://opencode.ai/v2/docs/mcp-servers)
-places entries under `mcp.servers`; omit `enabled` there (connections start by default).
+OpenCode 2 reads this entry too. Add `"codemode": false` to it there: otherwise
+OpenCode 2 hides MCP tools behind its `execute` tool and the agent sees only the
+server's name. In its [own layout](https://opencode.ai/v2/docs/mcp-servers), the entry
+goes under `mcp.servers`, without `enabled`. By hand you get the search tool only;
+`oko setup` also adds the plugin that answers a code question before the first turn.
 
 ## Verify a real search
 

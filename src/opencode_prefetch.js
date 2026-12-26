@@ -1,17 +1,19 @@
 // Managed by oko setup: Oko answers a code question before the agent's first
 // turn. `oko setup --client opencode --no-prefetch` removes this file.
 //
-// OpenCode has no prompt hook in its configuration; `chat.message` runs before
-// the first model call and its added parts reach the model. Plugins cannot call
-// OpenCode's own MCP connection, so this keeps one Oko process of its own and
-// asks it the same way Claude Code's and Codex's hooks do: `search` with the
-// prompt and a hidden `prefetch` argument. Oko decides; most prompts get nothing.
+// OpenCode has no prompt hook in its configuration, so this plugin is the hook.
+// It serves both plugin APIs: OpenCode 1 (1.18.29 and newer) calls `server`,
+// OpenCode 2 calls `setup`. Plugins cannot call OpenCode's own MCP
+// connection, so this keeps one Oko process of its own and asks it the same way
+// Claude Code's and Codex's hooks do: `search` with the prompt and a hidden
+// `prefetch` argument. Oko decides; most prompts get nothing.
 import { spawn } from "node:child_process";
 
 const COMMAND = __OKO_COMMAND__;
 const ENV = __OKO_ENV__;
 // OpenCode has no hook timeout of its own: the prompt waits at most this long.
 const PATIENCE_MS = 5000;
+const CONTEXT_KEY = "oko.prefetch";
 
 let server;
 let lastRequest = 0;
@@ -101,7 +103,37 @@ async function answer(prompt, sessionID, onReady) {
   return JSON.parse(text)?.hookSpecificOutput?.additionalContext;
 }
 
-export const OkoPrefetch = async () => ({
+// Oko's answer within the time a prompt may wait, or nothing.
+async function prefetch(prompt, sessionID) {
+  let timer;
+  let finished = false;
+  const began = performance.now();
+  let expire;
+  const onReady = (reply) => {
+    const policy = reply?.result?.capabilities?.experimental?.["oko/lupa-prefetch"];
+    if (finished || policy?.version !== 1 || !Number.isInteger(policy.clientWaitMs)
+        || policy.clientWaitMs <= PATIENCE_MS || policy.clientWaitMs > 15000) return;
+    clearTimeout(timer);
+    // Total budget includes initialization; never start another full wait.
+    timer = setTimeout(expire, Math.max(0, policy.clientWaitMs - (performance.now() - began)));
+  };
+  try {
+    return await Promise.race([
+      answer(prompt, sessionID, onReady),
+      new Promise((resolve) => {
+        expire = () => { finished = true; resolve(); };
+        timer = setTimeout(expire, PATIENCE_MS);
+      }),
+    ]);
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+  }
+}
+
+// OpenCode 1: `chat.message` runs before the first model call, and the parts it
+// adds reach the model.
+const OkoPrefetch = async () => ({
   "chat.message": async (input, output) => {
     try {
       const prompt = output.parts
@@ -110,31 +142,7 @@ export const OkoPrefetch = async () => ({
         .join("\n")
         .trim();
       if (!prompt) return;
-      let timer;
-      let finished = false;
-      const began = performance.now();
-      let expire;
-      const onReady = (reply) => {
-        const policy = reply?.result?.capabilities?.experimental?.["oko/lupa-prefetch"];
-        if (finished || policy?.version !== 1 || !Number.isInteger(policy.clientWaitMs)
-            || policy.clientWaitMs <= PATIENCE_MS || policy.clientWaitMs > 15000) return;
-        clearTimeout(timer);
-        // Total budget includes initialization; never start another full wait.
-        timer = setTimeout(expire, Math.max(0, policy.clientWaitMs - (performance.now() - began)));
-      };
-      let context;
-      try {
-        context = await Promise.race([
-        answer(prompt, input.sessionID, onReady),
-        new Promise((resolve) => {
-          expire = () => { finished = true; resolve(); };
-          timer = setTimeout(expire, PATIENCE_MS);
-        }),
-        ]);
-      } finally {
-        finished = true;
-        clearTimeout(timer);
-      }
+      const context = await prefetch(prompt, input.sessionID);
       if (!context) return;
       output.parts.push({
         id: partId(),
@@ -149,3 +157,32 @@ export const OkoPrefetch = async () => ({
     }
   },
 });
+
+// OpenCode 2: the `prompt` hook keeps Oko's answer in the message's metadata,
+// which is saved with the session and not shown, and each model request gets it
+// back as a text part of that same message.
+async function setup(ctx) {
+  await ctx.session.hook("prompt", async (event) => {
+    try {
+      const prompt = event.prompt.text?.trim();
+      if (!prompt) return;
+      const context = await prefetch(prompt, event.sessionID);
+      if (context) event.metadata = { ...event.metadata, [CONTEXT_KEY]: context };
+    } catch {
+      // As above.
+    }
+  });
+  const restore = (event) => {
+    for (const message of event.messages) {
+      const text = message.metadata?.[CONTEXT_KEY];
+      if (message.role !== "user" || typeof text !== "string") continue;
+      // Some providers join a message's text parts with nothing between them.
+      message.content = [...message.content, { type: "text", text: `\n\n${text}` }];
+    }
+  };
+  await ctx.session.hook("context", restore);
+  await ctx.session.hook("compaction", restore);
+  return () => server?.child.kill();
+}
+
+export default { id: "oko.prefetch", server: OkoPrefetch, setup };

@@ -353,6 +353,7 @@ fn opencode_setup_merges_the_connection_and_is_repeatable() {
     let server = &doc["mcp"]["oko"];
     assert_eq!(server["type"], "local");
     assert_eq!(server["enabled"], true);
+    assert_eq!(server["codemode"], false);
     let command = server["command"].as_array().unwrap();
     assert!(Path::new(command[0].as_str().unwrap()).is_file());
     assert_eq!(command[1], "mcp");
@@ -406,6 +407,68 @@ fn opencode_setup_merges_the_connection_and_is_repeatable() {
             .any(|line| line == "/opencode.json")
     );
 }
+/// OpenCode 2's own layout: servers under `mcp.servers`, no `enabled`.
+#[test]
+fn opencode_2_configuration_gets_the_entry_in_its_own_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let install = temp.path().join("bin");
+    fs::create_dir(&root).unwrap();
+    // An entry an earlier setup left in the OpenCode 1 place moves.
+    fs::write(
+        root.join("opencode.json"),
+        r#"{"mcp":{"oko":{"type":"local","command":["/old/oko","mcp"],"enabled":true,"environment":{"CUSTOM":"keep"}},"servers":{"other":{"type":"local","command":["untouched"]}}}}"#,
+    )
+    .unwrap();
+    let args = ["--no-jev", "--client", "opencode"];
+    assert_ok(&setup(executable(), &root, &install, &args));
+    let saved = fs::read_to_string(root.join("opencode.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert!(doc["mcp"].get("oko").is_none(), "{saved}");
+    let servers = &doc["mcp"]["servers"];
+    assert_eq!(servers["other"]["command"][0], "untouched");
+    let server = &servers["oko"];
+    assert_eq!(server["command"][1], "mcp");
+    assert_ne!(server["command"][0], "/old/oko");
+    assert_eq!(server["codemode"], false);
+    assert_eq!(server["environment"]["CUSTOM"], "keep");
+    assert!(server.get("enabled").is_none(), "{saved}");
+    assert_ok(&setup(executable(), &root, &install, &args));
+    assert_eq!(
+        fs::read_to_string(root.join("opencode.json")).unwrap(),
+        saved
+    );
+}
+/// `opencode.jsonc` may hold comments setup would lose, so it stays as it is.
+#[test]
+fn opencode_jsonc_is_left_alone_and_the_entry_goes_beside_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let original = "{\n  // a comment\n  \"model\": \"custom\",\n}\n";
+    fs::write(root.join("opencode.jsonc"), original).unwrap();
+    assert_ok(&setup(
+        executable(),
+        &root,
+        &temp.path().join("bin"),
+        &["--no-jev", "--client", "opencode"],
+    ));
+    assert_eq!(
+        fs::read_to_string(root.join("opencode.jsonc")).unwrap(),
+        original
+    );
+    assert!(!root.join("opencode.json").exists());
+    let saved = fs::read_to_string(root.join(".opencode/opencode.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(doc["mcp"]["oko"]["command"][1], "mcp");
+    let ignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert!(
+        ignore
+            .lines()
+            .any(|line| line == "/.opencode/opencode.json"),
+        "{ignore}"
+    );
+}
 #[test]
 fn opencode_configuration_setup_cannot_own_is_not_overwritten() {
     for (name, original) in [
@@ -417,12 +480,19 @@ fn opencode_configuration_setup_cannot_own_is_not_overwritten() {
             "opencode.json",
             r#"{"mcp":{"oko":{"type":"local","command":["someone-elses-server"]}}}"#,
         ),
-        ("opencode.json", r#"{"mcp":{"servers":{}}}"#),
-        ("opencode.jsonc", "{}"),
+        (
+            "opencode.json",
+            r#"{"mcp":{"servers":{"oko":{"type":"local","command":["someone-elses-server"]}}}}"#,
+        ),
+        (".opencode/opencode.jsonc", "{}"),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         fs::create_dir(&root).unwrap();
+        if name.starts_with(".opencode/") {
+            fs::create_dir(root.join(".opencode")).unwrap();
+            fs::write(root.join("opencode.jsonc"), "{}").unwrap();
+        }
         fs::write(root.join(name), original).unwrap();
         let output = setup(
             executable(),
@@ -1035,14 +1105,26 @@ fn the_opencode_plugin_adds_oko_s_answer_to_a_code_prompt_only() {
     fs::write(
         &script,
         format!(
-            r#"const {{ OkoPrefetch }} = await import({plugin:?});
-const hooks = await OkoPrefetch({{}});
+            r#"const plugin = (await import({plugin:?})).default;
+const hooks = await plugin.server({{}});
 const results = [];
-for (const text of ["Explain how retry_upload gives up", "commit this and push"]) {{
+const prompts = ["Explain how retry_upload gives up", "commit this and push"];
+for (const text of prompts) {{
   const output = {{ message: {{ id: "msg_1" }}, parts: [{{ type: "text", text }}] }};
   await hooks["chat.message"]({{ sessionID: "ses_1" }}, output);
   results.push(output.parts.slice(1));
 }}
+// OpenCode 2: the prompt hook's metadata comes back on each request's messages.
+const v2 = {{}};
+await plugin.setup({{ session: {{ hook: async (name, run) => {{ v2[name] = run; }} }} }});
+const messages = [];
+for (const text of prompts) {{
+  const event = {{ sessionID: "ses_2", prompt: {{ text }}, metadata: {{ kept: 1 }} }};
+  await v2.prompt(event);
+  messages.push({{ role: "user", content: [{{ type: "text", text: event.prompt.text }}], metadata: event.metadata }});
+}}
+await v2.context({{ messages }});
+results.push(messages, plugin.id);
 console.log(JSON.stringify(results));
 process.exit(0);
 "#,
@@ -1063,6 +1145,19 @@ process.exit(0);
     assert!(text.starts_with("Oko answer for this prompt."), "{text}");
     assert!(text.contains("pub fn retry_upload"), "{text}");
     assert_eq!(results[1], serde_json::json!([]), "a chore gets nothing");
+    let messages = &results[2];
+    assert_eq!(results[3], "oko.prefetch");
+    let content = messages[0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["text"], "Explain how retry_upload gives up");
+    let text = content[1]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("\n\nOko answer for this prompt."),
+        "{text}"
+    );
+    assert!(text.contains("pub fn retry_upload"), "{text}");
+    assert_eq!(messages[0]["metadata"]["kept"], 1);
+    assert_eq!(messages[1]["content"].as_array().unwrap().len(), 1);
 }
 
 #[test]

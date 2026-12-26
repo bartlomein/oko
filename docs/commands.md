@@ -9,7 +9,7 @@ Every Oko command, with the help text the tool itself prints. This page is gener
 | --- | --- | --- |
 | [`oko setup`](#oko-setup) | Connect Oko to a coding tool in a project | [mcp](mcp.md#set-up-a-project) |
 | [`oko lupa`](#oko-lupa) | Install, start or stop Lupa, the local ranking model | [lupa](lupa.md) |
-| [`oko ranker`](#oko-ranker) | Show or switch the model that ranks results: Lupa, Jev, Clef, OpenAI or Gemini | [configuration](configuration.md#ranking-model) |
+| [`oko ranker`](#oko-ranker) | Show or switch the model that ranks results: Lupa, Jev, Clef or OpenAI | [configuration](configuration.md#ranking-model) |
 | [`oko upgrade`](#oko-upgrade) | Install the latest Oko release | [installation](installation.md) |
 | [`oko auth`](#oko-auth) | Save or remove a TypeSafe key (only for the Jev ranker) | [configuration](configuration.md) |
 | [`oko stats`](#oko-stats) | What Jev ranking has cost you | [configuration](configuration.md) |
@@ -53,7 +53,7 @@ coding tools (default: codex; separate several with commas, or use all).
 Installs a stable copy, checks MCP, then connects each tool:
   codex     updates .codex/config.toml
   claude    runs `claude mcp add-json --scope local` (needs the claude command)
-  opencode  updates opencode.json
+  opencode  updates opencode.json (OpenCode 1 and 2)
   pi        updates .pi/mcp.json (Pi 1.0+)
   cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json
 Adds a managed search section to the instructions each tool reads (AGENTS.md,

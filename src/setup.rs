@@ -11,7 +11,7 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, Table, value};
 
-const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY]\n                 [--no-jev] [--no-instructions] [--no-hooks] [--no-prefetch]\n                 [--install-dir DIRECTORY] [--quiet]\n\nSet up Oko in the chosen project (default: current directory) for one or more\ncoding tools (default: codex; separate several with commas, or use all).\nInstalls a stable copy, checks MCP, then connects each tool:\n  codex     updates .codex/config.toml\n  claude    runs `claude mcp add-json --scope local` (needs the claude command)\n  opencode  updates opencode.json\n  pi        updates .pi/mcp.json (Pi 1.0+)\n  cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json\nAdds a managed search section to the instructions each tool reads (AGENTS.md,\nand CLAUDE.md for Claude Code) unless --no-instructions is set.\nFor Claude Code it also adds hooks and a permission rule in\n.claude/settings.local.json so the agent and its subagents know Oko is loaded.\nFor all five it adds a prompt hook through which Oko answers a code question\nbefore the agent's first turn (--no-prefetch skips that one; --no-hooks skips\nevery hook).\n--no-jev sets up local-only search without credentials or network calls.\n--install-dir overrides the per-user application bin directory; `oko upgrade`\nrefreshes every project set up with the copy there.\n--quiet prints only errors.";
+const USAGE: &str = "Usage: oko setup [--client codex|claude|opencode|pi|cursor|all] [--root DIRECTORY]\n                 [--no-jev] [--no-instructions] [--no-hooks] [--no-prefetch]\n                 [--install-dir DIRECTORY] [--quiet]\n\nSet up Oko in the chosen project (default: current directory) for one or more\ncoding tools (default: codex; separate several with commas, or use all).\nInstalls a stable copy, checks MCP, then connects each tool:\n  codex     updates .codex/config.toml\n  claude    runs `claude mcp add-json --scope local` (needs the claude command)\n  opencode  updates opencode.json (OpenCode 1 and 2)\n  pi        updates .pi/mcp.json (Pi 1.0+)\n  cursor    updates .cursor/mcp.json, .cursor/hooks.json and .cursor/cli.json\nAdds a managed search section to the instructions each tool reads (AGENTS.md,\nand CLAUDE.md for Claude Code) unless --no-instructions is set.\nFor Claude Code it also adds hooks and a permission rule in\n.claude/settings.local.json so the agent and its subagents know Oko is loaded.\nFor all five it adds a prompt hook through which Oko answers a code question\nbefore the agent's first turn (--no-prefetch skips that one; --no-hooks skips\nevery hook).\n--no-jev sets up local-only search without credentials or network calls.\n--install-dir overrides the per-user application bin directory; `oko upgrade`\nrefreshes every project set up with the copy there.\n--quiet prints only errors.";
 const MANAGED: &str = "# Managed by oko setup";
 const START: &str = "<!-- oko:search:start -->";
 const END: &str = "<!-- oko:search:end -->";
@@ -487,7 +487,7 @@ fn codex_prompt_hook(doc: &mut DocumentMut, prefetch: bool) -> Result<()> {
     }
     Ok(())
 }
-/// OpenCode's prompt hook: a plugin OpenCode loads from the project's
+/// OpenCode's prompt hook: a plugin OpenCode 1 and 2 load from the project's
 /// `.opencode/plugins/`. OpenCode has no prompt hook in its configuration.
 const OPENCODE_PLUGIN: &str = include_str!("opencode_prefetch.js");
 const OPENCODE_PLUGIN_PATH: &str = ".opencode/plugins/oko-prefetch.js";
@@ -526,6 +526,9 @@ fn launches_oko(command: &str, first_arg: Option<&str>) -> bool {
     Path::new(command).file_stem().and_then(|s| s.to_str()) == Some("oko")
         && first_arg == Some("mcp")
 }
+/// The OpenCode configuration with Oko's server in it. The entry goes directly
+/// under `mcp`, which OpenCode 1 and 2 both read, unless the file already uses
+/// OpenCode 2's own `mcp.servers`.
 fn opencode(original: &str, exe: &Path, root: &Path, rg: &Path, offline: bool) -> Result<String> {
     use serde_json::{Map, Value, json};
     let before: Value = if original.trim().is_empty() {
@@ -546,21 +549,33 @@ fn opencode(original: &str, exe: &Path, root: &Path, rg: &Path, offline: bool) -
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .context("opencode.json mcp must be an object; nothing was overwritten")?;
-    if mcp.get("servers").is_some_and(Value::is_object) {
-        bail!(
-            "opencode.json uses the v2 mcp.servers layout, which setup does not edit; nothing was overwritten. Add the entry from docs/clients.md by hand."
-        );
-    }
-    if let Some(existing) = mcp.get("oko") {
-        let command = existing.get("command").and_then(Value::as_array);
-        let part = |i: usize| command.and_then(|c| c.get(i)).and_then(Value::as_str);
-        if !part(0).is_some_and(|program| launches_oko(program, part(1))) {
-            bail!(
-                "An Oko MCP entry already exists in opencode.json and was not created by setup. Rename or remove that entry before continuing."
-            );
+    let check_owner = |servers: &Map<String, Value>| -> Result<()> {
+        if let Some(existing) = servers.get("oko") {
+            let command = existing.get("command").and_then(Value::as_array);
+            let part = |i: usize| command.and_then(|c| c.get(i)).and_then(Value::as_str);
+            if !part(0).is_some_and(|program| launches_oko(program, part(1))) {
+                bail!(
+                    "An Oko MCP entry already exists in opencode.json and was not created by setup. Rename or remove that entry before continuing."
+                );
+            }
         }
-    }
-    let server = mcp
+        Ok(())
+    };
+    check_owner(mcp)?;
+    let native = mcp.get("servers").is_some_and(Value::is_object);
+    let servers = if native {
+        // One entry, in the layout the file uses.
+        let earlier = mcp.remove("oko");
+        let servers = mcp["servers"].as_object_mut().expect("checked above");
+        check_owner(servers)?;
+        if let Some(earlier) = earlier {
+            servers.entry("oko").or_insert(earlier);
+        }
+        servers
+    } else {
+        mcp
+    };
+    let server = servers
         .entry("oko")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
@@ -569,7 +584,16 @@ fn opencode(original: &str, exe: &Path, root: &Path, rg: &Path, offline: bool) -
     command.extend(server_args(root, offline)?);
     server.insert("type".into(), json!("local"));
     server.insert("command".into(), json!(command));
-    server.insert("enabled".into(), json!(true));
+    if native {
+        // OpenCode 2 connects a listed server unless it says `disabled`.
+        server.remove("enabled");
+        server.remove("disabled");
+    } else {
+        server.insert("enabled".into(), json!(true));
+    }
+    // OpenCode 2 otherwise hides MCP tools behind its `execute` tool, where the
+    // agent sees only the server's name. OpenCode 1 ignores the setting.
+    server.insert("codemode".into(), json!(false));
     server
         .entry("environment")
         .or_insert_with(|| Value::Object(Map::new()))
@@ -1514,8 +1538,11 @@ fn refuse_redirected_dirs(options: &Options) -> Result<()> {
     {
         bail!("Project .cursor must be a real directory");
     }
-    if wants(Client::Pi) {
-        for relative in [".pi", ".pi/extensions"] {
+    for (client, dirs) in [
+        (Client::Pi, [".pi", ".pi/extensions"]),
+        (Client::OpenCode, [".opencode", ".opencode/plugins"]),
+    ] {
+        for relative in dirs.into_iter().filter(|_| wants(client)) {
             if let Ok(meta) = fs::symlink_metadata(options.root.join(relative))
                 && (meta.file_type().is_symlink() || !meta.is_dir())
             {
@@ -1583,17 +1610,29 @@ fn codex_edits(target: &Target, plan: &mut Plan) -> Result<()> {
     ));
     Ok(())
 }
-/// Plans the OpenCode edits: opencode.json and the prompt-hook plugin. Returns
+/// The file that holds Oko's OpenCode entry. Setup cannot keep the comments in
+/// an `opencode.jsonc`, so beside one it uses `.opencode/opencode.json`, which
+/// OpenCode reads as well.
+fn opencode_config(root: &Path) -> Result<(PathBuf, &'static str)> {
+    if !root.join("opencode.jsonc").exists() {
+        return Ok((root.join("opencode.json"), "/opencode.json"));
+    }
+    if root.join(".opencode/opencode.jsonc").exists() {
+        bail!(
+            "This project uses opencode.jsonc and .opencode/opencode.jsonc, which setup does not edit. Add the entry from docs/clients.md by hand, or run setup for the other tools with --client."
+        );
+    }
+    Ok((
+        root.join(".opencode/opencode.json"),
+        "/.opencode/opencode.json",
+    ))
+}
+/// Plans the OpenCode edits: its configuration and the prompt-hook plugin. Returns
 /// whether an opencode.json that was already there is changed.
 fn opencode_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
     let options = target.options;
     let mut shared_opencode = false;
-    if options.root.join("opencode.jsonc").exists() {
-        bail!(
-            "This project uses opencode.jsonc, which setup does not edit. Add the entry from docs/clients.md by hand, or run setup for the other tools with --client."
-        );
-    }
-    let path = options.root.join("opencode.json");
+    let (path, ignore) = opencode_config(&options.root)?;
     let before = text(&path)?;
     let after = opencode(
         before.as_deref().unwrap_or(""),
@@ -1605,7 +1644,7 @@ fn opencode_edits(target: &Target, plan: &mut Plan) -> Result<bool> {
     // A file that was already here may be shared; only a new one is ignored.
     if before.is_none() {
         plan.ignored
-            .push(("/opencode.json", "# Oko: machine-local OpenCode connection"));
+            .push((ignore, "# Oko: machine-local OpenCode connection"));
     } else {
         shared_opencode = before.as_deref() != Some(&after);
     }
@@ -1892,7 +1931,7 @@ fn print_summary(
                 Client::Pi =>
                     "Pi project configuration saved (requires Pi 1.0+). Start Pi, trust the project, and use /mcp to check Oko. Existing sessions need /reload. Built-in MCP must be enabled; legacy MCP adapter extensions can replace it.",
                 Client::OpenCode =>
-                    "OpenCode project configuration saved, with Oko's prompt hook in .opencode/plugins/. Start a new session and run `opencode mcp list` to check the connection.",
+                    "OpenCode project configuration saved, with Oko's prompt hook in .opencode/plugins/. Start a new session and ask it a code question. `opencode mcp list` shows the connection; OpenCode 2 may need a second try while it starts.",
                 Client::Cursor =>
                     "Cursor project configuration saved in .cursor/: the MCP connection, Oko's prompt hook with its rule in .cursor/rules/oko.mdc, and a permission that lets the Cursor CLI run Oko's search. Cursor adds project servers switched off: open the project in Cursor, go to Customize > MCPs, click oko and turn it on, then start a new chat.",
             }
@@ -1915,7 +1954,7 @@ fn print_summary(
     }
     if shared_opencode {
         println!(
-            "opencode.json already existed, so it was not added to .gitignore; it now holds paths for this machine. Keep that change out of shared commits."
+            "The project's OpenCode configuration already existed, so it was not added to .gitignore; it now holds paths for this machine. Keep that change out of shared commits."
         );
     }
     println!(
