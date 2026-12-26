@@ -44,7 +44,7 @@ Homebrew asks you to confirm any tool outside its main list. Type `y` to continu
 
 ```sh
 cd your-project
-oko setup --client claude     # or codex, cursor, opencode, pi, all
+oko setup --client opencode     # or claude, codex, cursor, pi, all
 ```
 
 Without Homebrew: `curl -fsSL https://raw.githubusercontent.com/bartlomein/oko/main/install.sh | sh`.
@@ -171,8 +171,9 @@ Each cell is agent alone → with Oko.
 Results from Oko 0.9 and earlier are in [older benchmarks](docs/benchmark-results.md).
 
 **Limits:** agents that already search with few calls have less to save, and in
-smaller tests some agent and model pairs saved nothing. Changes that touch many
-files still need the agent's own exploring.
+smaller tests some agent and model pairs saved nothing. With Claude Code and
+Opus 5.5, on 500 bugs, it made 18% fewer tool calls but wasn't really faster or
+cheaper. Changes that touch many files still need the agent's own exploring.
 
 ## Commands
 
