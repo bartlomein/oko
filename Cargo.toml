@@ -1,6 +1,6 @@
 [package]
 name = "oko"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 description = "Code search for coding agents, ranked by Lupa on your own computer or by a hosted model"
 default-run = "oko"

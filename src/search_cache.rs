@@ -61,10 +61,23 @@ pub struct Coverage {
     pub skipped_over_size: Vec<(String, u64)>,
     /// Files skipped as binary, non-UTF-8, blank, minified or unreadable.
     pub skipped_unreadable: usize,
+    /// Files never opened because their name says they are not source:
+    /// binary formats, lockfiles, source maps, minified bundles.
+    pub skipped_not_source: usize,
+    /// Files left out because the index reached its memory budget.
+    pub left_out_over_budget: usize,
+    /// That budget in MiB, when it left files out.
+    pub memory_budget_mb: Option<u64>,
 }
 const SKIPPED_PATHS_KEPT: usize = 256;
 impl Coverage {
-    fn new(indexed: usize, skipped: Vec<(String, search::SkipReason, u64)>) -> Self {
+    fn new(
+        indexed: usize,
+        skipped: Vec<(String, search::SkipReason, u64)>,
+        not_source: usize,
+        over_budget: usize,
+        budget: Option<u64>,
+    ) -> Self {
         let mut over_size: Vec<(String, u64)> = skipped
             .iter()
             .filter(|(_, reason, _)| *reason == search::SkipReason::OverSize)
@@ -73,7 +86,10 @@ impl Coverage {
         over_size.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         over_size.truncate(SKIPPED_PATHS_KEPT);
         Self {
-            discovered: indexed + skipped.len(),
+            discovered: indexed + skipped.len() + not_source + over_budget,
+            skipped_not_source: not_source,
+            left_out_over_budget: over_budget,
+            memory_budget_mb: budget.map(|bytes| bytes / (1024 * 1024)),
             indexed,
             skipped_unreadable: skipped
                 .iter()
@@ -289,7 +305,13 @@ impl WorkspaceCache {
         )?;
         let skipped = std::mem::take(&mut captured.capture.skipped);
         let sources = captured.capture.sources;
-        let coverage = Coverage::new(sources.len(), skipped);
+        let coverage = Coverage::new(
+            sources.len(),
+            skipped,
+            captured.capture.not_source,
+            captured.capture.over_budget,
+            captured.capture.budget,
+        );
         timings.read_files = captured.capture.read_files;
         timings.reused_contents = captured.capture.reused_contents;
         timings.validation = captured.capture.validation.into();

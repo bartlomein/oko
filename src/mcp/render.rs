@@ -17,7 +17,10 @@ pub(super) fn coverage_line(
         thousands(files.indexed),
         thousands(files.discovered)
     );
-    let skipped = files.skipped_over_size.len() + files.skipped_unreadable;
+    let skipped = files.skipped_over_size.len()
+        + files.skipped_unreadable
+        + files.skipped_not_source
+        + files.left_out_over_budget;
     if skipped > 0 {
         let mut reasons = Vec::new();
         if !files.skipped_over_size.is_empty() {
@@ -25,6 +28,18 @@ pub(super) fn coverage_line(
         }
         if files.skipped_unreadable > 0 {
             reasons.push(format!("{} unreadable", files.skipped_unreadable));
+        }
+        if files.skipped_not_source > 0 {
+            reasons.push(format!(
+                "{} not source",
+                thousands(files.skipped_not_source)
+            ));
+        }
+        if files.left_out_over_budget > 0 {
+            reasons.push(format!(
+                "{} past the memory budget",
+                thousands(files.left_out_over_budget)
+            ));
         }
         line.push_str(&format!(
             " ({} skipped: {})",
@@ -49,6 +64,16 @@ pub(super) fn coverage_line(
             _ => ", built now",
         },
     );
+    if files.left_out_over_budget > 0 {
+        // The agent can act on this: grep still sees every file.
+        line.push_str(&format!(
+            " · this folder is larger than Oko's memory budget{}: code nearest the top was kept, the rest is not searched here (use grep for it, search a subfolder, or raise OKO_MEMORY_BUDGET_MB)",
+            files
+                .memory_budget_mb
+                .map(|megabytes| format!(" ({} MiB)", thousands(megabytes as usize)))
+                .unwrap_or_default()
+        ));
+    }
     let lower = question.to_ascii_lowercase();
     if let Some((path, bytes)) = files.skipped_over_size.iter().find(|(path, _)| {
         let stem = path

@@ -707,6 +707,21 @@ Files are discovered with `rg --files`. Text files up to 256 KiB are indexed
 whole; files of a parsed language up to 1 MiB are indexed by their
 definitions only (a generated table gets no chunks; a minified file is
 skipped); binary, non-UTF-8, blank and larger files are skipped and counted.
+
+Some files are never opened, and are counted as `not source`: binary formats
+by extension, lockfiles (`*.lock`, `package-lock.json`, `npm-shrinkwrap.json`,
+`pnpm-lock.yaml`, `go.sum`), source maps (`*.map`) and files named as minified
+(`*.min.js`, `*.min.css`). Data files (`csv`, `tsv`, `jsonl`, `ndjson`, `log`)
+are indexed up to 64 KiB. A script or stylesheet over 8 KiB whose lines average
+more than 200 bytes is treated as minified.
+
+The index has a [memory budget](configuration.md#memory). A folder that does
+not fit is searched in part, and the line says so:
+
+```
+Index: 14,355 of 4,716,282 files (4,701,927 skipped: 17 over size, 183 unreadable, 187,012 not source, 4,514,715 past the memory budget), 14,355 parsed for symbols (py, ts, js, tsx), rescanned · this folder is larger than Oko's memory budget (2,048 MiB): code nearest the top was kept, the rest is not searched here (use grep for it, search a subfolder, or raise OKO_MEMORY_BUDGET_MB)
+```
+
 `watched` means the index is kept current by the file watcher, `rescanned`
 that this search re-validated it, `built now` that it was just created. When a
 word of the question is the file stem of a skipped file, that file is named

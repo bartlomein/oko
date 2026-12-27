@@ -10,7 +10,10 @@ use std::{
     io::Read,
     path::Path,
     process::Command,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -23,11 +26,26 @@ pub const MINIFIED_LINE_BYTES: usize = 200;
 /// The size a file may have and still be read: the lexical cap for every
 /// file, the parser's cap for the languages it understands.
 pub fn file_byte_limit(path: &str) -> usize {
-    if crate::navigation::supports(path) {
+    if DATA_EXTENSIONS.contains(&extension(path).as_str()) {
+        DATA_FILE_BYTES
+    } else if crate::navigation::supports(path) {
         crate::navigation::PARSED_FILE_BYTES.max(MAX_FILE_BYTES)
     } else {
         MAX_FILE_BYTES
     }
+}
+/// Rows and records, not code: read only while small.
+pub const DATA_FILE_BYTES: usize = 64 * 1024;
+const DATA_EXTENSIONS: &[&str] = &["csv", "tsv", "jsonl", "ndjson", "log"];
+/// Shipped as one long line when built; `is_minified` decides from the text.
+const MINIFIABLE_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "css"];
+/// Below this a long line is a short file, not a bundle.
+pub const MINIFIED_FILE_BYTES: usize = 8 * 1024;
+fn extension(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 /// Over the lexical cap: chunk only its definitions, and only if it is not
 /// minified.
@@ -43,6 +61,25 @@ pub enum SkipReason {
     OverSize,
     /// Binary, not UTF-8, blank, minified or unreadable.
     Unreadable,
+}
+/// Lockfiles without the `lock` extension.
+const LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "go.sum",
+];
+/// Never source, by name alone: such a file is not opened. Binary formats,
+/// lockfiles, source maps and files named as minified.
+pub fn not_source(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let extension = extension(path);
+    BINARY_EXTENSIONS.contains(&extension.as_str())
+        || extension == "map"
+        || LOCKFILES.contains(&name.as_str())
+        || [".min.js", ".min.mjs", ".min.cjs", ".min.css"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 /// Extensions that are never source, whatever their size.
 const BINARY_EXTENSIONS: &[&str] = &[
@@ -1402,7 +1439,7 @@ pub(crate) fn workspace_files(cwd: &Path) -> Result<Vec<WorkspaceFile>> {
     let root = cwd
         .canonicalize()
         .context("Cannot resolve workspace root")?;
-    let files = workspace_paths(cwd)?;
+    let files = workspace_selection(&root)?.paths;
     let workers = if files.len() < 64 {
         1
     } else {
@@ -1464,6 +1501,179 @@ pub(crate) fn workspace_paths(cwd: &Path) -> Result<Vec<String>> {
     files.sort_by(|a, b| compare_text(a, b));
     files.dedup();
     Ok(files)
+}
+
+/// Memory the index takes for a file: this much for each byte of its text,
+/// and this much whatever its size (chunks, word tables, symbols, stamps).
+/// Fitted to the MCP server in December 2026 (11,550 files of 158 MB took
+/// 1.5 GB; 15,954 files of 62 MB took 1.4 GB), then raised by a quarter:
+/// parsed code, which is kept first, costs more than the average file.
+const MEMORY_PER_SOURCE_BYTE: u64 = 6;
+const MEMORY_PER_FILE: u64 = 90 * 1024;
+fn file_cost(text_bytes: u64) -> u64 {
+    text_bytes
+        .saturating_mul(MEMORY_PER_SOURCE_BYTE)
+        .saturating_add(MEMORY_PER_FILE)
+}
+const BUDGET_VARIABLE: &str = "OKO_MEMORY_BUDGET_MB";
+/// Roots one server holds at once; they share one budget.
+static BUDGET_SHARES: AtomicU64 = AtomicU64::new(1);
+pub fn set_budget_shares(roots: usize) {
+    BUDGET_SHARES.store(roots.max(1) as u64, AtomicOrdering::Relaxed);
+}
+
+fn physical_memory() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf takes no pointers and reports failure as -1.
+        let (pages, size) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PHYS_PAGES),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
+        (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Memory one server's indexes may take, in bytes: `OKO_MEMORY_BUDGET_MB`
+/// when set (`0` or `off` for no limit), else a quarter of the machine's
+/// memory and never under 1 GiB. `None` is no limit.
+pub fn memory_budget() -> Option<u64> {
+    const MIB: u64 = 1024 * 1024;
+    if let Ok(given) = std::env::var(BUDGET_VARIABLE) {
+        let given = given.trim().to_ascii_lowercase();
+        if matches!(given.as_str(), "0" | "off" | "none" | "unlimited") {
+            return None;
+        }
+        if let Ok(megabytes) = given.parse::<u64>() {
+            return Some(megabytes.saturating_mul(MIB));
+        }
+    }
+    // An unknown machine is taken for a small one.
+    let memory = physical_memory().unwrap_or(8 * 1024 * MIB);
+    Some((memory / 4).max(1024 * MIB))
+}
+
+/// Memory one root's index may take: the roots share the budget evenly.
+fn root_budget() -> Option<u64> {
+    memory_budget().map(|memory| memory / BUDGET_SHARES.load(AtomicOrdering::Relaxed))
+}
+
+/// The discovered files the index will read, in discovery order, and how
+/// many it leaves out without opening them.
+#[derive(Debug, Default)]
+pub(crate) struct Selection {
+    pub paths: Vec<String>,
+    /// Never source by name; see `not_source`.
+    pub not_source: usize,
+    /// Past the memory budget.
+    pub over_budget: usize,
+    /// The budget those were past, in bytes of memory.
+    pub budget: Option<u64>,
+}
+
+pub(crate) fn workspace_selection(root: &Path) -> Result<Selection> {
+    let mut selection = select(root, workspace_paths(root)?, root_budget());
+    selection.budget = memory_budget().filter(|_| selection.over_budget > 0);
+    Ok(selection)
+}
+
+/// Folders of installed libraries: someone else's code, searched while
+/// there is room and the first left out when there is not.
+const LIBRARY_FOLDERS: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    "site-packages",
+    "__pycache__",
+];
+/// Which files are kept when not all fit: code in a parsed language before
+/// other text, then data, installed libraries last; then files nearer the
+/// root; then path order. The same tree gives the same choice, so a saved
+/// index stays valid.
+fn budget_order(path: &str) -> (u8, usize) {
+    let extension = extension(path);
+    let library = path
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|folder| LIBRARY_FOLDERS.contains(&folder));
+    let kind = if library {
+        3
+    } else if crate::navigation::supports(path) {
+        0
+    } else if DATA_EXTENSIONS.contains(&extension.as_str())
+        || matches!(
+            extension.as_str(),
+            "json" | "geojson" | "xml" | "svg" | "snap"
+        )
+    {
+        2
+    } else {
+        1
+    };
+    (kind, path.bytes().filter(|byte| *byte == b'/').count())
+}
+
+fn select(root: &Path, files: Vec<String>, budget: Option<u64>) -> Selection {
+    let listed = files.len();
+    let mut paths: Vec<String> = files.into_iter().filter(|path| !not_source(path)).collect();
+    let not_source = listed - paths.len();
+    let Some(budget) = budget else {
+        return Selection {
+            paths,
+            not_source,
+            ..Selection::default()
+        };
+    };
+    // No file is read past the parser's cap, so this many always fit and the
+    // common small project costs no metadata reads here.
+    let largest = crate::navigation::PARSED_FILE_BYTES.max(MAX_FILE_BYTES) as u64;
+    if (paths.len() as u64).saturating_mul(file_cost(largest)) <= budget {
+        return Selection {
+            paths,
+            not_source,
+            ..Selection::default()
+        };
+    }
+    let mut order: Vec<usize> = (0..paths.len()).collect();
+    order.sort_by_cached_key(|index| budget_order(&paths[*index]));
+    let mut keep = vec![false; paths.len()];
+    let mut spent = 0u64;
+    let mut kept = 0usize;
+    for index in order {
+        let path = &paths[index];
+        // A file over its own cap is listed as over size and never read.
+        let text = fs::metadata(root.join(path))
+            .map(|metadata| metadata.len())
+            .ok()
+            .filter(|bytes| *bytes <= file_byte_limit(path) as u64)
+            .unwrap_or(0);
+        spent = spent.saturating_add(file_cost(text));
+        // The first file that does not fit ends the list: files after it are
+        // not opened, which is what keeps a tree of millions cheap.
+        if spent > budget {
+            break;
+        }
+        keep[index] = true;
+        kept += 1;
+    }
+    let over_budget = paths.len() - kept;
+    if over_budget > 0 {
+        let mut keep = keep.into_iter();
+        paths.retain(|_| keep.next().unwrap_or(false));
+    }
+    Selection {
+        paths,
+        not_source,
+        over_budget,
+        budget: None,
+    }
 }
 
 /// Metadata reuse is enabled only for Unix stamps with subsecond change time.
@@ -1611,7 +1821,10 @@ fn read_workspace_file(
         return Ok(None);
     }
     // A big file is worth its definitions; a minified one has none to offer.
-    if bytes.len() > MAX_FILE_BYTES && is_minified(&String::from_utf8_lossy(&bytes)) {
+    let minifiable = bytes.len() > MAX_FILE_BYTES
+        || (bytes.len() > MINIFIED_FILE_BYTES
+            && MINIFIABLE_EXTENSIONS.contains(&extension(file).as_str()));
+    if minifiable && is_minified(&String::from_utf8_lossy(&bytes)) {
         return Ok(None);
     }
     let raw_digest = Sha256::digest(&bytes);
@@ -1796,6 +2009,139 @@ mod tests {
         ] {
             assert!(!is_test_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn files_that_are_not_source_by_name_are_never_opened() {
+        for path in [
+            "logo.PNG",
+            "Cargo.lock",
+            "web/package-lock.json",
+            "pnpm-lock.yaml",
+            "go.sum",
+            "dist/app.min.js",
+            "dist/app.js.map",
+            "model.bin",
+        ] {
+            assert!(not_source(path), "{path}");
+        }
+        for path in [
+            "src/lock.rs",
+            "package.json",
+            "docs/map.md",
+            "src/min.js",
+            "Makefile",
+            "locales/en.json",
+        ] {
+            assert!(!not_source(path), "{path}");
+        }
+        assert_eq!(file_byte_limit("rows/export.csv"), DATA_FILE_BYTES);
+        assert_eq!(file_byte_limit("notes.txt"), MAX_FILE_BYTES);
+        assert_eq!(file_byte_limit("locales/en.json"), MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn a_small_bundle_on_one_line_is_not_read_but_short_code_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let bundle = format!("var a={};\n", "x(1);".repeat(MINIFIED_FILE_BYTES / 4));
+        fs::write(root.join("bundle.js"), &bundle).unwrap();
+        fs::write(root.join("short.js"), "export const a = 1;\n").unwrap();
+        // Prose has long lines too; only script and style files are judged.
+        fs::write(root.join("notes.md"), &bundle).unwrap();
+        let files: Vec<String> = ["bundle.js", "notes.md", "short.js"]
+            .map(String::from)
+            .to_vec();
+        let read = read_workspace_paths(&root, &files, 1).unwrap();
+        assert_eq!(
+            read.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["notes.md", "short.js"]
+        );
+    }
+
+    #[test]
+    fn a_budget_keeps_code_near_the_root_first_and_counts_the_rest() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        let body = "fn f() {}\n".repeat(100);
+        let files: Vec<String> = [
+            "a/b/c/deep.rs",
+            "a/near.rs",
+            "icon.png",
+            "notes.md",
+            "rows.csv",
+            "top.rs",
+        ]
+        .map(String::from)
+        .to_vec();
+        for file in &files {
+            fs::write(root.join(file), &body).unwrap();
+        }
+        let cost = file_cost(body.len() as u64);
+        // No budget: only the name rule applies, and the order is discovery's.
+        let all = select(&root, files.clone(), None);
+        assert_eq!(all.paths.len(), 5);
+        assert_eq!((all.not_source, all.over_budget), (1, 0));
+        // Room for three: the code, nearest the root first, before prose and data.
+        let three = select(&root, files.clone(), Some(cost * 3));
+        assert_eq!(three.paths, ["a/b/c/deep.rs", "a/near.rs", "top.rs"]);
+        assert_eq!((three.not_source, three.over_budget), (1, 2));
+        let two = select(&root, files.clone(), Some(cost * 2));
+        assert_eq!(two.paths, ["a/near.rs", "top.rs"]);
+        // Prose before data, and the same choice every time.
+        let four = select(&root, files.clone(), Some(cost * 4));
+        assert_eq!(
+            four.paths,
+            ["a/b/c/deep.rs", "a/near.rs", "notes.md", "top.rs"]
+        );
+        assert_eq!(
+            select(&root, files.clone(), Some(cost * 4)).paths,
+            four.paths
+        );
+        // A budget that holds everything changes nothing.
+        let roomy = select(&root, files, Some(u64::MAX));
+        assert_eq!((roomy.paths.len(), roomy.over_budget), (5, 0));
+    }
+
+    #[test]
+    fn installed_libraries_are_searched_while_there_is_room_and_left_out_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let files: Vec<String> = [
+            "app/deep/in/the/tree/own.rs",
+            "node_modules/pkg/index.js",
+            "notes.md",
+            "py/.venv/lib/site-packages/pkg/mod.py",
+            "rows.csv",
+            "src/venv.rs",
+        ]
+        .map(String::from)
+        .to_vec();
+        let body = "fn f() {}\n".repeat(100);
+        for file in &files {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), &body).unwrap();
+        }
+        let cost = file_cost(body.len() as u64);
+        assert_eq!(select(&root, files.clone(), None).paths, files);
+        // The project's own code, prose and data all come before a library.
+        let own = select(&root, files.clone(), Some(cost * 4));
+        assert_eq!(
+            own.paths,
+            [
+                "app/deep/in/the/tree/own.rs",
+                "notes.md",
+                "rows.csv",
+                "src/venv.rs"
+            ]
+        );
+        let five = select(&root, files, Some(cost * 5));
+        assert!(
+            five.paths
+                .contains(&"node_modules/pkg/index.js".to_string())
+        );
+        assert_eq!(five.over_budget, 1);
     }
 
     #[test]

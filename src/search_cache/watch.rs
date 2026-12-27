@@ -260,6 +260,11 @@ pub(super) struct CapturedSources {
     pub sources: Vec<WorkspaceFile>,
     /// Discovered files that are not indexed, with why and their size.
     pub skipped: Vec<(String, search::SkipReason, u64)>,
+    /// Discovered files never opened: not source by name, and past the
+    /// memory budget (with that budget in bytes).
+    pub not_source: usize,
+    pub over_budget: usize,
+    pub budget: Option<u64>,
     pub read_files: usize,
     pub reused_contents: usize,
     pub validation: &'static str,
@@ -411,7 +416,8 @@ impl WorkspaceWatch {
         let full = validation_reason != "metadata-and-events";
         // This runs even with no events: additions, deletions, ignore rules and
         // branch changes must be visible before asynchronous delivery catches up.
-        let paths = search::workspace_paths(&self.root)?;
+        let selection = search::workspace_selection(&self.root)?;
+        let paths = selection.paths;
         let inside = if full {
             HashMap::new()
         } else {
@@ -494,6 +500,9 @@ impl WorkspaceWatch {
         Ok(CapturedSources {
             sources,
             skipped,
+            not_source: selection.not_source,
+            over_budget: selection.over_budget,
+            budget: selection.budget,
             read_files: read.len(),
             reused_contents,
             validation: if full { "full" } else { "incremental" },
@@ -520,7 +529,8 @@ fn skipped_files(
 }
 
 pub(super) fn capture_full(root: &Path) -> Result<CapturedSources> {
-    let paths = search::workspace_paths(root)?;
+    let selection = search::workspace_selection(root)?;
+    let paths = selection.paths;
     let sources =
         search::read_workspace_paths(root, &paths, super::preparation_workers(paths.len()))?;
     let indexed: HashSet<&str> = sources.iter().map(|source| source.path.as_str()).collect();
@@ -528,6 +538,9 @@ pub(super) fn capture_full(root: &Path) -> Result<CapturedSources> {
     Ok(CapturedSources {
         sources,
         skipped,
+        not_source: selection.not_source,
+        over_budget: selection.over_budget,
+        budget: selection.budget,
         read_files: paths.len(),
         reused_contents: 0,
         validation: "full",

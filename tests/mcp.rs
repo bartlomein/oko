@@ -2374,15 +2374,20 @@ fn the_coverage_line_counts_skipped_files_and_names_one_the_question_mentions() 
         vec![b'x'; oko::search::MAX_FILE_BYTES + 1],
     )
     .unwrap();
-    fs::write(root.path().join("blob.bin"), b"auth\0enticate").unwrap();
+    fs::write(root.path().join("blob"), b"auth\0enticate").unwrap();
+    // Named as binary: counted without being opened.
+    fs::write(root.path().join("blob.bin"), b"authenticate").unwrap();
     let mut client = Client::start(root.path(), true, None);
     client.initialize();
     let plain = client.search(json!({"question":"authentication token"}));
     let text = plain["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.starts_with("Index: 1 of 3 files (2 skipped: 1 over size, 1 unreadable), "),
+        text.starts_with(
+            "Index: 1 of 4 files (3 skipped: 1 over size, 1 unreadable, 1 not source), "
+        ),
         "{text}"
     );
+    assert!(!text.contains("memory budget"), "{text}");
     assert!(!text.contains("skipped: ledger.txt"), "{text}");
     let mentioned = client.search(json!({"question":"authentication token in the ledger"}));
     let text = mentioned["result"]["content"][0]["text"].as_str().unwrap();
@@ -2391,10 +2396,71 @@ fn the_coverage_line_counts_skipped_files_and_names_one_the_question_mentions() 
         "{text}"
     );
     let metrics = &mentioned["metrics"]["coverage"];
-    assert_eq!(metrics["files"]["discovered"], 3);
+    assert_eq!(metrics["files"]["discovered"], 4);
     assert_eq!(metrics["files"]["indexed"], 1);
     assert_eq!(metrics["files"]["skippedUnreadable"], 1);
+    assert_eq!(metrics["files"]["skippedNotSource"], 1);
+    assert_eq!(metrics["files"]["leftOutOverBudget"], 0);
     assert_eq!(metrics["files"]["skippedOverSize"][0][0], "ledger.txt");
+}
+
+#[test]
+fn a_folder_past_the_memory_budget_is_searched_in_part_and_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("deep/in/the/tree")).unwrap();
+    fs::write(
+        root.path().join("deep/in/the/tree/refunds.rs"),
+        "fn refund_cancelled_order() { reverse_charge(); }\n",
+    )
+    .unwrap();
+    fs::create_dir(root.path().join("notes")).unwrap();
+    for index in 0..40 {
+        fs::write(
+            root.path().join(format!("notes/{index:02}.txt")),
+            format!("meeting notes {index}\n").repeat(200),
+        )
+        .unwrap();
+    }
+    let cache = tempfile::tempdir().unwrap();
+    // 1 MiB of memory is room for about a dozen small files.
+    let mut client = Client::start_with_env(
+        root.path(),
+        true,
+        None,
+        cache.path(),
+        &[("OKO_MEMORY_BUDGET_MB", "1")],
+    );
+    client.initialize();
+    let response = client.search(json!({"question":"refund a cancelled order"}));
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Index: "), "{text}");
+    assert!(text.contains(" past the memory budget"), "{text}");
+    assert!(
+        text.contains("larger than Oko's memory budget (1 MiB)"),
+        "{text}"
+    );
+    // Code is kept before prose, however deep it sits.
+    assert!(text.contains("deep/in/the/tree/refunds.rs"), "{text}");
+    let files = &response["metrics"]["coverage"]["files"];
+    let left_out = files["leftOutOverBudget"].as_u64().unwrap();
+    assert!(left_out > 0 && left_out < 40, "{files}");
+    assert_eq!(files["discovered"], 41);
+    assert_eq!(files["indexed"].as_u64().unwrap() + left_out, 41);
+    assert_eq!(files["memoryBudgetMb"], 1);
+    // The same folder with no limit is searched whole.
+    drop(client);
+    let mut client = Client::start_with_env(
+        root.path(),
+        true,
+        None,
+        cache.path(),
+        &[("OKO_MEMORY_BUDGET_MB", "0")],
+    );
+    client.initialize();
+    let response = client.search(json!({"question":"refund a cancelled order"}));
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Index: 41 of 41 files"), "{text}");
+    assert!(!text.contains("memory budget"), "{text}");
 }
 
 #[test]

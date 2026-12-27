@@ -114,6 +114,25 @@ An MCP server prepares its root in the background at startup so the first search
 is a memory hit; set `OKO_NO_PREWARM=1` to defer that work to the first search.
 See [startup preparation](mcp.md#startup-preparation).
 
+## Memory
+
+Oko keeps its index of a folder in memory. The index may take up to a quarter
+of the computer's memory, and never less than 1 GiB; the folders of one server
+share that amount. A normal project is far below it, and nothing changes.
+
+A folder that does not fit is searched in part. Kept first: code in a language
+Oko parses, then other text, then data files, then installed libraries
+(`node_modules`, `.venv`, `venv`, `site-packages`, `__pycache__`); within each,
+files nearer the top of the folder. The first line of an answer says how many
+files were left out, so the agent knows to use grep for the rest. Searching a
+subfolder (`directory`) gives that subfolder the whole budget.
+
+Set `OKO_MEMORY_BUDGET_MB` in the process environment to change the amount, in
+MiB; `0` removes the limit. It is not read from `.env`. The amount is an
+estimate of what the index takes (about 6 bytes for each byte of source, plus
+90 KiB a file), not a hard cap on the process: in a folder of millions of
+files, listing the files takes memory and time of its own on every search.
+
 Set `OKO_JEV_TIMEOUT_MS` (500–10000, default 4000 with Jev) to change how long
 an MCP search waits for the ranking model before returning labelled keyword
 matches instead; see the [MCP reference](mcp.md).

@@ -2776,6 +2776,7 @@ impl OkoServer {
     /// limit on searches at once, and nothing else.
     fn for_roots(roots: Vec<PathBuf>, offline: bool) -> Self {
         let mut server = Self::new(roots[0].clone(), offline);
+        oko::search::set_budget_shares(roots.len());
         if roots.len() > 1 {
             let projects = project_names(&roots)
                 .into_iter()
