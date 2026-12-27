@@ -2,7 +2,7 @@
 name = "oko"
 version = "1.0.3"
 edition = "2024"
-description = "A small search and ranking CLI and Rust library with TypeSafe AI Jev reranking"
+description = "Code search for coding agents, ranked by Lupa on your own computer or by a hosted model"
 default-run = "oko"
 license = "MIT"
 repository = "https://github.com/bartlomein/oko"
