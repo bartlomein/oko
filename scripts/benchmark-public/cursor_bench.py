@@ -208,18 +208,21 @@ def start_cursor(env, folders):
     open. Cursor lists a folder under Recents, where the session script picks
     it, only when it starts on that folder; so it starts once on each."""
     for folder in folders:
-        subprocess.run(['osascript', '-e', 'quit app "Cursor"'], check=False)
-        for _ in range(40):
-            if subprocess.run(['pgrep', '-f', f'{APP}/Contents/MacOS/Cursor'], capture_output=True).returncode:
+        # Cursor sometimes outlives its quit, and a start beside the old one
+        # opens no port: end the old one, and start again if no port opens.
+        for attempt in range(3):
+            subprocess.run(['osascript', '-e', 'quit app "Cursor"'], check=False)
+            for wait in range(80):
+                if subprocess.run(['pgrep', '-f', f'{APP}/Contents/MacOS/Cursor'], capture_output=True).returncode:
+                    break
+                if wait == 40:
+                    subprocess.run(['pkill', '-f', f'{APP}/Contents/MacOS/Cursor'], check=False)
+                time.sleep(0.5)
+            size_window()
+            subprocess.Popen([str(APP / 'Contents/MacOS/Cursor'), f'--remote-debugging-port={PORT}', str(folder)], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            if any(listening() or time.sleep(0.5) for _ in range(120)):
                 break
-            time.sleep(0.5)
-        size_window()
-        subprocess.Popen([str(APP / 'Contents/MacOS/Cursor'), f'--remote-debugging-port={PORT}', str(folder)], env=env,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        for _ in range(120):
-            if listening():
-                break
-            time.sleep(0.5)
         else:
             raise SystemExit('Cursor did not open its debugging port')
         time.sleep(6)

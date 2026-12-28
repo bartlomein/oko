@@ -332,7 +332,15 @@ def prepare(args):
         from builds import prepare_builds
         if SUITE == 'pi' or getattr(args, 'working_tree', False):
             from builds import prepare_working_build
-            builds = {'current': prepare_working_build(PROJECT, BUILD_STATE)}
+            builds = {}
+            if any(c in CONDITIONS for c in ('previous', PREFETCH_PREVIOUS)):
+                # The working source against a committed build: the baseline ref, frozen as usual. Built
+                # first, so the validator's dependency is the working build's, as without a baseline.
+                from builds import prepare_ref_build
+                builds['previous'] = prepare_ref_build(PROJECT, BUILD_STATE, args.baseline_ref, 'previous')
+            builds['current'] = prepare_working_build(PROJECT, BUILD_STATE)
+            if builds.get('previous', {}).get('sha256') == builds['current']['sha256']:
+                raise ValueError('Previous and current executables are identical; inspect build provenance')
         else:
             builds = prepare_builds(PROJECT, BUILD_STATE, args.baseline_ref, args.current_ref)
         args.oko = Path(builds['current']['path'])

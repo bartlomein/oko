@@ -50,7 +50,7 @@ class CacheSessionTests(unittest.TestCase):
                     self.assertEqual('--proxy' in config, enabled)
                     self.assertNotIn('TYPESAFE_API_KEY', env)
                     if client == 'codex':
-                        self.assertIn('skip_host_skill_discovery', args)
+                        self.assertTrue(set(r.codex_skip_host_skills(args[0])) <= set(args))
                         self.assertIn('project_doc_max_bytes=0', args)
                     if client == 'codex' and continuation:
                         self.assertEqual(args[1:3], ['exec', 'resume'])
