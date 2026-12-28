@@ -325,7 +325,7 @@ impl ContextPacket {
                     path: path.clone(),
                     start_line: chunk.start_line,
                     end_line: chunk.end_line,
-                    text: chunk.text.clone(),
+                    text: chunk.text.to_string(),
                     symbol: Some(SymbolHeader {
                         name: method.name.clone(),
                         line: method.start,
@@ -382,7 +382,8 @@ mod tests {
                 .skip(start - 1)
                 .take(end - start + 1)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         }
     }
@@ -446,7 +447,7 @@ mod tests {
         packet.results[0].sources = vec![chunk(&source, route, route + 2)];
         packet.results[0].excerpt.start_line = 7;
         packet.results[0].excerpt.end_line = route + 2;
-        packet.results[0].excerpt.text = chunk(&source, 7, route + 2).text;
+        packet.results[0].excerpt.text = chunk(&source, 7, route + 2).text.to_string();
         assert_eq!(
             packet.add_possible_rust_helpers(&corpus, &accepted).len(),
             1
@@ -573,7 +574,7 @@ mod tests {
         );
         let (mut corpus, accepted, mut packet) = fixture(SOURCE, "value.inspect", "fn inspect");
         let mut conflicting = accepted[0].0.clone();
-        conflicting.text = conflicting.text.replace("true", "false");
+        conflicting.text = conflicting.text.replace("true", "false").into();
         corpus.push(conflicting.clone());
         assert!(
             packet

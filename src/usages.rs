@@ -200,7 +200,8 @@ type FileLines<'a> = BTreeMap<&'a str, BTreeMap<usize, &'a str>>;
 /// corpus does not change while it lives.
 pub struct Scans<'a> {
     corpus: &'a [Chunk],
-    memo: std::cell::RefCell<HashMap<String, std::rc::Rc<FileLines<'a>>>>,
+    /// By name and by whether only files holding it as a whole word were read.
+    memo: std::cell::RefCell<HashMap<(String, bool), std::rc::Rc<FileLines<'a>>>>,
 }
 
 impl<'a> Scans<'a> {
@@ -213,15 +214,24 @@ impl<'a> Scans<'a> {
     pub fn corpus(&self) -> &'a [Chunk] {
         self.corpus
     }
-    /// The lines that contain `name`, scanned once per name.
+    /// The lines that contain `name`, for readers that keep only lines
+    /// naming it as a word. Scanned once per name.
     fn lines(&self, name: &str) -> std::rc::Rc<FileLines<'a>> {
-        if let Some(lines) = self.memo.borrow().get(name) {
+        self.scan(name, true)
+    }
+    /// The lines that contain `text` anywhere, also inside longer names.
+    fn lines_containing(&self, text: &str) -> std::rc::Rc<FileLines<'a>> {
+        self.scan(text, false)
+    }
+    fn scan(&self, name: &str, as_word: bool) -> std::rc::Rc<FileLines<'a>> {
+        let key = (name.to_owned(), as_word);
+        if let Some(lines) = self.memo.borrow().get(&key) {
             return std::rc::Rc::clone(lines);
         }
-        let lines = std::rc::Rc::new(lines_by_path(self.corpus, name));
+        let lines = std::rc::Rc::new(lines_by_path(self.corpus, name, as_word));
         self.memo
             .borrow_mut()
-            .insert(name.to_owned(), std::rc::Rc::clone(&lines));
+            .insert(key, std::rc::Rc::clone(&lines));
         lines
     }
 }
@@ -229,14 +239,46 @@ impl<'a> Scans<'a> {
 /// The lines that contain `name`, by file. Every reader looks only at lines
 /// naming the definition (as a word, or through a Rails association, whose
 /// needle is scanned for separately), so other lines are never copied.
-fn lines_by_path<'a>(corpus: &'a [Chunk], name: &str) -> FileLines<'a> {
+/// `as_word`: the reader keeps only lines where `name` stands as a word, so
+/// files that hold it only inside longer names need not be read.
+fn lines_by_path<'a>(corpus: &'a [Chunk], name: &str, as_word: bool) -> FileLines<'a> {
     // One searcher for the whole corpus: `str::contains` would build a new
     // one per chunk, which cost as much as the search itself.
     let finder = memchr::memmem::Finder::new(name.as_bytes());
+    // A snapshot knows which files hold a plain identifier as a whole word.
+    // Only those can have a line a reader keeps, since every reader wants the
+    // name as a word; a file that holds it only inside longer names is left
+    // unread. Any other name or corpus is walked in full below.
+    if let Some(runs) = as_word
+        .then(|| search::chunks_with_token(corpus, name))
+        .flatten()
+    {
+        let mut files: BTreeMap<&str, BTreeMap<usize, &str>> = BTreeMap::new();
+        for chunk in runs.into_iter().flatten() {
+            let Some(chunk_lines) = search::chunk_lines(chunk) else {
+                continue;
+            };
+            for (number, text) in chunk_lines {
+                if finder.find(text.as_bytes()).is_some() {
+                    files
+                        .entry(chunk.path.as_str())
+                        .or_default()
+                        .entry(number)
+                        .or_insert(text);
+                }
+            }
+        }
+        return files;
+    }
+    // Read in passing: only the files that mention the name keep their text.
     let mentioning: std::collections::HashSet<&str> = corpus
-        .iter()
-        .filter(|chunk| finder.find(chunk.text.as_bytes()).is_some())
-        .map(|chunk| chunk.path.as_str())
+        .chunk_by(|a, b| a.path == b.path)
+        .filter(|run| {
+            search::passing_texts(*run)
+                .iter()
+                .any(|(_, text)| finder.find(text.as_bytes()).is_some())
+        })
+        .map(|run| run[0].path.as_str())
         .collect();
     let mut files: BTreeMap<&str, BTreeMap<usize, &str>> = BTreeMap::new();
     if mentioning.is_empty() {
@@ -271,7 +313,7 @@ fn lines_for<'a>(pin: &Pin, scans: &Scans<'a>) -> (FileLines<'a>, Option<rails::
         .then(|| rails::associations(&pin.name))
         .flatten();
     if let Some(associations) = &associations {
-        for (path, lines) in scans.lines(&associations.needle).iter() {
+        for (path, lines) in scans.lines_containing(&associations.needle).iter() {
             if !path.ends_with(".rb") {
                 continue;
             }
@@ -1327,26 +1369,38 @@ pub fn unused(
         .collect();
     let names: HashSet<&str> = candidates.iter().map(|(_, d)| d.name.as_str()).collect();
     // One pass over the code: where each candidate name occurs, capped.
+    // A snapshot knows which files hold one of the names as a word; the
+    // others have nothing to count and are not read. A name that is not a
+    // plain identifier is never found as a word, so it selects no file.
+    let plain = |name: &&str| {
+        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
+    let runs = search::chunks_with_any_token(corpus, names.iter().copied().filter(plain))
+        .unwrap_or_else(|| corpus.chunk_by(|a, b| a.path == b.path).collect());
     let mut occurrences: HashMap<&str, Vec<(&str, usize)>> = HashMap::new();
-    for chunk in corpus {
-        if is_docs_path(&chunk.path) {
+    for run in runs {
+        if is_docs_path(&run[0].path) {
             continue;
         }
-        let Some(lines) = search::chunk_lines(chunk) else {
-            continue;
-        };
-        for (number, line) in lines {
-            if is_comment(&chunk.path, line) {
+        // Read in passing: only positions are kept, never the text.
+        let texts = search::passing_texts(run);
+        for (chunk, text) in texts.iter() {
+            let Some(lines) = search::chunk_lines_of(chunk, text) else {
                 continue;
-            }
-            for word in line
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .filter(|w| !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit()))
-            {
-                if let Some(name) = names.get(word) {
-                    let seen = occurrences.entry(name).or_default();
-                    if seen.len() < USE_CAP {
-                        seen.push((chunk.path.as_str(), number));
+            };
+            for (number, line) in lines {
+                if is_comment(&chunk.path, line) {
+                    continue;
+                }
+                for word in line
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit()))
+                {
+                    if let Some(name) = names.get(word) {
+                        let seen = occurrences.entry(name).or_default();
+                        if seen.len() < USE_CAP {
+                            seen.push((chunk.path.as_str(), number));
+                        }
                     }
                 }
             }

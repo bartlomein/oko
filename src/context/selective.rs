@@ -153,7 +153,7 @@ pub(super) fn names_and_uses(chunk: &Chunk) -> (HashSet<String>, HashSet<String>
         return (names, uses);
     };
     let mut source = chunk.clone();
-    source.text = masked;
+    source.text = masked.into();
     (raw_names_and_uses(&source).0, uses)
 }
 
@@ -309,7 +309,7 @@ pub fn select_lookup_candidates(
             path: chunk.path.clone(),
             start_line: chunk.start_line,
             end_line: chunk.end_line,
-            text: chunk.text.clone(),
+            text: chunk.text.to_string(),
             symbol: None,
             truncated: true,
             whole_file: false,
@@ -746,7 +746,8 @@ mod tests {
                 .skip(start - 1)
                 .take(end - start + 1)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         };
         let helper = slice(136, 163);
@@ -950,7 +951,8 @@ mod tests {
                 .skip(start - 1)
                 .take(end - start + 1)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         };
         let primary = slice(73, 82);
@@ -1257,7 +1259,8 @@ mod tests {
                 .skip(start - 1)
                 .take(end - start + 1)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         };
         let primary = slice(126, 142);
@@ -1282,7 +1285,8 @@ mod tests {
                 .split('\n')
                 .take(41)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         };
         assert_eq!(

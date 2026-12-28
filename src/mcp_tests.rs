@@ -367,6 +367,7 @@ fn function_completion_respects_native_cap_without_losing_ranked_evidence() {
                 navigation: &nav,
                 accepted: vec![],
             }),
+            oko::search::text_failures(),
         )
         .unwrap();
         assert!(serde_json::to_vec(&result).unwrap().len() <= limit);
@@ -392,7 +393,7 @@ fn one_definition_of_a_chunk() -> oko::context::ContextPacket {
     let chunk = oko::search::Chunk {
         start_line: 1,
         end_line: 15,
-        text: source.trim_end().to_owned(),
+        text: source.trim_end().to_owned().into(),
         ..corpus[0].clone()
     };
     oko::context::build_packet(&corpus, &[(chunk, 0.9)], "refresh token")
@@ -415,6 +416,7 @@ fn sent(limit: usize, grow: bool) -> (String, usize) {
         grow,
         Refill::Off,
         None,
+        oko::search::text_failures(),
     )
     .unwrap();
     let size = serde_json::to_vec(&result).unwrap().len();
@@ -485,6 +487,7 @@ fn an_excerpt_that_grew_is_remembered_as_fitted_too() {
         true,
         Refill::Off,
         None,
+        oko::search::text_failures(),
     )
     .unwrap();
     let memory = lock_memory(&memory);
@@ -781,6 +784,7 @@ fn reply_beside(
         grow,
         refill,
         None,
+        oko::search::text_failures(),
     )
     .ok()?;
     let size = serde_json::to_vec(&result).unwrap().len();
@@ -869,7 +873,7 @@ fn section_file(names: &[&str], calls: &[&str]) -> (Vec<oko::search::Chunk>, oko
     let section = oko::search::Chunk {
         start_line: 1,
         end_line: source.lines().count(),
-        text: source.to_owned(),
+        text: source.to_owned().into(),
         ..corpus[0].clone()
     };
     (corpus, section)
@@ -1196,6 +1200,7 @@ fn remembered(
         grow,
         refill,
         None,
+        oko::search::text_failures(),
     )
     .unwrap();
     text_of(&result)

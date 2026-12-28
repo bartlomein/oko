@@ -6,7 +6,7 @@ use crate::context::step_budget;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tree_sitter::{Node, ParseOptions, Parser};
 
@@ -113,7 +113,216 @@ pub struct FileFacts {
     definitions_only: bool,
 }
 
+/// One file's facts as an index keeps them: packed, and unpacked only when
+/// something looks into the file. Most files are never looked into, and the
+/// unpacked form is several times larger. With a saved index not even the
+/// packed facts are held: they are read from it when first looked into.
+pub struct PackedFacts {
+    summary: Arc<[u8]>,
+    facts: Packed,
+    /// The facts, and the bytes counted as kept for them.
+    unpacked: OnceLock<(FileFacts, usize)>,
+}
+#[derive(Clone)]
+enum Packed {
+    Held(Arc<[u8]>),
+    /// In a saved index, under this path and content digest.
+    Saved(Arc<SavedFacts>, Arc<str>, Arc<str>),
+}
+
+/// The packed facts saved for a path and a content digest; an error when
+/// they are missing or damaged.
+type ReadFacts = Box<dyn Fn(&str, &str) -> anyhow::Result<Vec<u8>> + Send + Sync>;
+
+/// Reads packed facts out of one saved index and counts what is kept
+/// unpacked of them.
+pub(crate) struct SavedFacts {
+    read: ReadFacts,
+    /// Told that facts could not be read, so that the saved index is not
+    /// used again.
+    failed: Box<dyn Fn() + Send + Sync>,
+    kept_bytes: std::sync::atomic::AtomicUsize,
+}
+impl SavedFacts {
+    pub(crate) fn new(
+        read: impl Fn(&str, &str) -> anyhow::Result<Vec<u8>> + Send + Sync + 'static,
+        failed: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            read: Box::new(read),
+            failed: Box::new(failed),
+            kept_bytes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+    /// A rough count of the bytes of unpacked facts that were read from the
+    /// saved index and are still kept.
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.kept_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Unpacked facts take about this many times their packed size.
+const UNPACKED_TIMES: usize = 4;
+
+impl PackedFacts {
+    pub fn pack(facts: &FileFacts) -> Self {
+        Self {
+            // Bytes that fail to unpack read as a file without facts.
+            summary: postcard::to_allocvec(&facts.summary())
+                .unwrap_or_default()
+                .into(),
+            facts: Packed::Held(postcard::to_allocvec(facts).unwrap_or_default().into()),
+            unpacked: OnceLock::new(),
+        }
+    }
+    /// From the two packed parts, as `saved` returns them.
+    #[cfg(test)]
+    pub(crate) fn from_saved(summary: Vec<u8>, facts: Vec<u8>) -> Self {
+        Self {
+            summary: summary.into(),
+            facts: Packed::Held(facts.into()),
+            unpacked: OnceLock::new(),
+        }
+    }
+    /// With the packed facts left in a saved index, under `path` and the
+    /// content `digest`, to be read from there when first looked into.
+    pub(crate) fn left_in(
+        saved: &Arc<SavedFacts>,
+        summary: &[u8],
+        path: &str,
+        digest: &str,
+    ) -> Self {
+        Self {
+            summary: summary.into(),
+            facts: Packed::Saved(Arc::clone(saved), path.into(), digest.into()),
+            unpacked: OnceLock::new(),
+        }
+    }
+    /// The same facts, with nothing unpacked.
+    pub(crate) fn forgotten(&self) -> Self {
+        Self {
+            summary: Arc::clone(&self.summary),
+            facts: self.facts.clone(),
+            unpacked: OnceLock::new(),
+        }
+    }
+    /// The packed summary and the packed facts; the latter empty when they
+    /// were left in a saved index.
+    pub(crate) fn saved(&self) -> (&[u8], &[u8]) {
+        match &self.facts {
+            Packed::Held(facts) => (&self.summary, facts),
+            Packed::Saved(..) => (&self.summary, &[]),
+        }
+    }
+    pub(crate) fn summary(&self) -> FactsSummary {
+        postcard::from_bytes(&self.summary).unwrap_or_default()
+    }
+    /// The facts, unpacked on first use and then kept. Facts that do not
+    /// unpack, or are not well formed, read as a file without facts. Facts
+    /// that cannot be read from a saved index do too, and that is reported.
+    pub fn facts(&self) -> &FileFacts {
+        let unpack = |bytes: &[u8]| {
+            postcard::from_bytes::<FileFacts>(bytes)
+                .ok()
+                .filter(FileFacts::well_formed)
+        };
+        &self
+            .unpacked
+            .get_or_init(|| match &self.facts {
+                Packed::Held(bytes) => (unpack(bytes).unwrap_or_default(), 0),
+                Packed::Saved(saved, path, digest) => match (saved.read)(path, digest) {
+                    // What comes back is what was saved: the reader checks
+                    // it. Facts that do not unpack or are not well formed
+                    // were saved so, and are those of a file without facts
+                    // here as they are when held. Nothing is wrong with the
+                    // saved index.
+                    Ok(bytes) => match unpack(&bytes) {
+                        Some(facts) => {
+                            let kept = bytes.len() * UNPACKED_TIMES;
+                            saved
+                                .kept_bytes
+                                .fetch_add(kept, std::sync::atomic::Ordering::Relaxed);
+                            (facts, kept)
+                        }
+                        None => (FileFacts::default(), 0),
+                    },
+                    Err(_) => {
+                        (saved.failed)();
+                        (FileFacts::default(), 0)
+                    }
+                },
+            })
+            .0
+    }
+    /// The facts were taken from this text: see `FileFacts::matches_captured_source`.
+    pub(crate) fn matches_captured_source(&self, bytes: usize, digest: &[u8; 32]) -> bool {
+        let summary = self.summary();
+        summary.bytes == bytes && summary.digest.as_slice() == digest
+    }
+}
+impl Drop for PackedFacts {
+    fn drop(&mut self) {
+        if let (Packed::Saved(saved, ..), Some((_, kept))) = (&self.facts, self.unpacked.get()) {
+            saved
+                .kept_bytes
+                .fetch_sub(*kept, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// What name lookups need from one file's facts, without the facts: enough
+/// to say which files define or call a name. The facts themselves are only
+/// needed for the files a question then looks into.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FactsSummary {
+    valid: bool,
+    partial: bool,
+    definitions_only: bool,
+    /// Size and digest of the text the facts were taken from.
+    bytes: usize,
+    digest: Vec<u8>,
+    /// The leaf name of each definition, in order.
+    definitions: Vec<String>,
+    /// Each call made from inside a definition, in order: the reference's
+    /// number, and the name it binds to within the file (a definition's name,
+    /// or the imported name).
+    calls: Vec<(u32, String)>,
+}
+
 impl FileFacts {
+    pub(crate) fn summary(&self) -> FactsSummary {
+        FactsSummary {
+            valid: self.valid,
+            partial: self.partial,
+            definitions_only: self.definitions_only,
+            bytes: self.bytes,
+            digest: self.digest.clone(),
+            definitions: self
+                .definitions
+                .iter()
+                .map(|definition| definition.name.clone())
+                .collect(),
+            calls: self
+                .references
+                .iter()
+                .enumerate()
+                .filter(|(_, reference)| reference.is_call && reference.caller.is_some())
+                .filter_map(|(number, reference)| {
+                    let name = match reference.target {
+                        BindingTarget::Definition(id) => {
+                            self.definitions.get(id).map(|d| d.name.as_str())
+                        }
+                        BindingTarget::Import(id) => {
+                            self.imports.get(id).map(|i| i.imported.as_str())
+                        }
+                        BindingTarget::Opaque => None,
+                    }?;
+                    Some((u32::try_from(number).ok()?, name.to_owned()))
+                })
+                .collect(),
+        }
+    }
+
     /// Parsed, with definitions worth aligning chunks to.
     pub fn has_definitions(&self) -> bool {
         self.valid && !self.definitions.is_empty()
@@ -136,7 +345,13 @@ impl FileFacts {
         self.path == path
             && self.bytes == bytes
             && self.digest.as_slice() == digest
-            && self.lines > 0
+            && self.well_formed()
+    }
+
+    /// Every count and position is within bounds: what a reader relies on.
+    fn well_formed(&self) -> bool {
+        let bytes = self.bytes;
+        self.lines > 0
             && self.lines <= bytes.saturating_add(1)
             && self.definitions.len() <= MAX_FACTS
             && self.references.len() <= MAX_FACTS
@@ -152,7 +367,8 @@ impl FileFacts {
                     && d.end_line <= self.lines
                     && d.start_byte <= d.end_byte
                     && d.end_byte <= self.bytes
-                    && !d.name.is_empty()
+                    // A name may be empty: JavaScript allows a method under
+                    // the key "" (old selector engines have one).
                     && d.qualified.ends_with(d.name.as_str())
                     && d.container.is_none_or(|i| i < self.definitions.len())
             })
@@ -1655,25 +1871,104 @@ pub struct IndexCoverage {
     pub definitions: usize,
 }
 
+/// What is known of a file without unpacking its facts.
+#[derive(Clone, Copy, Default)]
+struct FileState {
+    valid: bool,
+    partial: bool,
+    definitions_only: bool,
+}
+
+/// Values by name, packed: entered into a map while an index is built, then
+/// only read. A map of strings and vectors took several times the room.
+struct Names<T> {
+    /// Every name end to end, in the order they were first entered.
+    text: String,
+    /// Where each name ends in `text`.
+    ends: Vec<u32>,
+    /// The names' numbers in the byte order of the names, to find one.
+    sorted: Vec<u32>,
+    /// Where each name's values start in `values`, and where the last end.
+    starts: Vec<u32>,
+    values: Vec<T>,
+}
+/// Names as they are entered: each with its place in the order of entry.
+type Entered<T> = HashMap<String, (u32, Vec<T>)>;
+impl<T> Names<T> {
+    fn new(entered: Entered<T>) -> Self {
+        let mut entered: Vec<(String, (u32, Vec<T>))> = entered.into_iter().collect();
+        entered.sort_unstable_by_key(|(_, (place, _))| *place);
+        let mut names = Self {
+            text: String::new(),
+            ends: Vec::with_capacity(entered.len()),
+            sorted: (0..entered.len() as u32).collect(),
+            starts: Vec::with_capacity(entered.len() + 1),
+            values: Vec::with_capacity(entered.iter().map(|(_, (_, values))| values.len()).sum()),
+        };
+        for (name, (_, values)) in entered {
+            names.text.push_str(&name);
+            names.ends.push(names.text.len() as u32);
+            names.starts.push(names.values.len() as u32);
+            names.values.extend(values);
+        }
+        names.starts.push(names.values.len() as u32);
+        names.text.shrink_to_fit();
+        let mut sorted = std::mem::take(&mut names.sorted);
+        sorted.sort_unstable_by_key(|&number| names.name(number as usize));
+        names.sorted = sorted;
+        names
+    }
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+    fn name(&self, number: usize) -> &str {
+        let start = number.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.text[start as usize..self.ends[number] as usize]
+    }
+    fn number(&self, name: &str) -> Option<usize> {
+        self.sorted
+            .binary_search_by(|&number| self.name(number as usize).cmp(name))
+            .ok()
+            .map(|at| self.sorted[at] as usize)
+    }
+    fn values(&self, number: usize) -> &[T] {
+        &self.values[self.starts[number] as usize..self.starts[number + 1] as usize]
+    }
+    fn get(&self, name: &str) -> &[T] {
+        self.number(name).map_or(&[], |number| self.values(number))
+    }
+}
+
 pub struct NavigationIndex {
-    files: Vec<(String, Arc<FileFacts>)>,
+    files: Vec<(String, Arc<PackedFacts>)>,
+    states: Vec<FileState>,
     paths: HashMap<String, usize>,
-    incoming: HashMap<String, Vec<(usize, usize)>>,
+    /// For a name, each call that binds to it: (file, reference in the file).
+    incoming: Names<(u32, u32)>,
     /// Definitions by leaf name, in path order.
-    by_name: HashMap<String, Vec<DefinitionRef>>,
-    /// Leaf names by their ASCII-lowercased form, for a case-insensitive fallback.
-    by_lower: HashMap<String, Vec<String>>,
+    by_name: Names<DefinitionRef>,
+    /// The numbers of the leaf names in the order of their ASCII-lowercased
+    /// form, then of entry: for a case-insensitive fallback.
+    by_lower: Vec<u32>,
     coverage: IndexCoverage,
 }
 impl NavigationIndex {
     pub fn new<'a>(files: impl IntoIterator<Item = (&'a str, &'a FileFacts)>) -> Self {
-        Self::new_shared(
+        Self::new_packed(
             files
                 .into_iter()
-                .map(|(path, facts)| (path, Arc::new(facts.clone()))),
+                .map(|(path, facts)| (path, Arc::new(PackedFacts::pack(facts)))),
         )
     }
     pub fn new_shared<'a>(files: impl IntoIterator<Item = (&'a str, Arc<FileFacts>)>) -> Self {
+        Self::new_packed(
+            files
+                .into_iter()
+                .map(|(path, facts)| (path, Arc::new(PackedFacts::pack(&facts)))),
+        )
+    }
+    /// From facts kept packed: only their summaries are unpacked here.
+    pub fn new_packed<'a>(files: impl IntoIterator<Item = (&'a str, Arc<PackedFacts>)>) -> Self {
         let mut files = files
             .into_iter()
             .map(|(path, facts)| (path.to_owned(), facts))
@@ -1685,76 +1980,104 @@ impl NavigationIndex {
             .map(|(i, (p, _))| (p.clone(), i))
             .collect();
         let mut index = Self {
-            incoming: HashMap::new(),
+            incoming: Names::new(HashMap::new()),
+            states: vec![FileState::default(); files.len()],
             files,
             paths,
-            by_name: HashMap::new(),
-            by_lower: HashMap::new(),
+            by_name: Names::new(HashMap::new()),
+            by_lower: Vec::new(),
             coverage: IndexCoverage::default(),
         };
+        let mut by_name: Entered<DefinitionRef> = HashMap::new();
+        let mut incoming: Entered<(u32, u32)> = HashMap::new();
         // Postings only: cross-file resolution happens for the selected evidence,
-        // not for every reference whenever a CLI process starts.
-        for (file, (path, facts)) in index.files.iter().enumerate() {
-            if !facts.valid {
-                continue;
+        // not for every reference whenever a CLI process starts. They are
+        // built from each file's summary alone.
+        let summaries: Vec<FactsSummary> = index
+            .files
+            .iter()
+            .map(|(_, facts)| facts.summary())
+            .collect();
+        for (file, summary) in summaries.iter().enumerate() {
+            index.note(file, summary, &mut by_name, &mut incoming);
+        }
+        // Built once and then only read: packed, with no room for growth.
+        index.by_name = Names::new(by_name);
+        index.incoming = Names::new(incoming);
+        let names = &index.by_name;
+        let lowered = |number: u32| {
+            names
+                .name(number as usize)
+                .bytes()
+                .map(|byte| byte.to_ascii_lowercase())
+        };
+        let mut by_lower: Vec<u32> = (0..names.len() as u32).collect();
+        by_lower.sort_unstable_by(|&a, &b| lowered(a).cmp(lowered(b)).then(a.cmp(&b)));
+        index.by_lower = by_lower;
+        index
+    }
+    /// Enter one file into the lookups by name. Files are entered in order.
+    fn note(
+        &mut self,
+        file: usize,
+        summary: &FactsSummary,
+        by_name: &mut Entered<DefinitionRef>,
+        incoming: &mut Entered<(u32, u32)>,
+    ) {
+        self.states[file] = FileState {
+            valid: summary.valid,
+            partial: summary.partial,
+            definitions_only: summary.definitions_only,
+        };
+        if !summary.valid {
+            return;
+        }
+        let path = &self.files[file].0;
+        if supports(path) {
+            self.coverage.parsed_files += 1;
+            self.coverage.partial_files += usize::from(summary.partial);
+            if let Some(extension) = path.rsplit('.').next() {
+                *self
+                    .coverage
+                    .extensions
+                    .entry(extension.to_owned())
+                    .or_default() += 1;
             }
-            if supports(path) {
-                index.coverage.parsed_files += 1;
-                index.coverage.partial_files += usize::from(facts.partial);
-                if let Some(extension) = path.rsplit('.').next() {
-                    *index
-                        .coverage
-                        .extensions
-                        .entry(extension.to_owned())
-                        .or_default() += 1;
-                }
-            }
-            for (definition, item) in facts.definitions.iter().enumerate() {
-                index.coverage.definitions += 1;
-                let entry = DefinitionRef { file, definition };
-                match index.by_name.get_mut(&item.name) {
-                    Some(refs) => refs.push(entry),
-                    None => {
-                        let lower = item.name.to_ascii_lowercase();
-                        if lower != item.name {
-                            index
-                                .by_lower
-                                .entry(lower)
-                                .or_default()
-                                .push(item.name.clone());
-                        }
-                        index.by_name.insert(item.name.clone(), vec![entry]);
-                    }
-                }
-            }
-            for (reference, item) in facts.references.iter().enumerate() {
-                if !item.is_call || item.caller.is_none() {
-                    continue;
-                }
-                let name = match item.target {
-                    BindingTarget::Definition(id) => {
-                        facts.definitions.get(id).map(|d| d.name.as_str())
-                    }
-                    BindingTarget::Import(id) => facts.imports.get(id).map(|i| i.imported.as_str()),
-                    BindingTarget::Opaque => None,
-                };
-                if let Some(name) = name {
-                    if let Some(postings) = index.incoming.get_mut(name) {
-                        postings.push((file, reference));
-                    } else {
-                        index
-                            .incoming
-                            .insert(name.to_owned(), vec![(file, reference)]);
-                    }
+        }
+        for (definition, name) in summary.definitions.iter().enumerate() {
+            self.coverage.definitions += 1;
+            let entry = DefinitionRef { file, definition };
+            match by_name.get_mut(name) {
+                Some((_, refs)) => refs.push(entry),
+                None => {
+                    let place = by_name.len() as u32;
+                    by_name.insert(name.clone(), (place, vec![entry]));
                 }
             }
         }
-        index
+        for (reference, name) in &summary.calls {
+            let reference = *reference as usize;
+            // Files and references are counted in far fewer than 2^32.
+            let entry = (file as u32, reference as u32);
+            match incoming.get_mut(name) {
+                Some((_, postings)) => postings.push(entry),
+                None => {
+                    let place = incoming.len() as u32;
+                    incoming.insert(name.clone(), (place, vec![entry]));
+                }
+            }
+        }
     }
-    /// Every definition of every parsed file, with its path.
+    /// One file's facts, unpacked if they were not yet.
+    fn facts(&self, file: usize) -> &FileFacts {
+        self.files[file].1.facts()
+    }
+    /// Every definition of every parsed file, with its path. This unpacks
+    /// the facts of every file.
     pub fn all_definitions(&self) -> impl Iterator<Item = (&str, &Definition)> {
         self.files.iter().flat_map(|(path, facts)| {
             facts
+                .facts()
                 .definitions
                 .iter()
                 .map(move |definition| (path.as_str(), definition))
@@ -1763,14 +2086,14 @@ impl NavigationIndex {
     pub fn definitions(&self, path: &str) -> &[Definition] {
         self.paths
             .get(path)
-            .map_or(&[], |file| self.files[*file].1.definitions.as_slice())
+            .map_or(&[], |file| self.facts(*file).definitions.as_slice())
     }
     /// Fully parsed: relationships in this file are precise. A file with syntax
     /// errors has definitions but keeps the lexical fallback for relationships.
     pub fn is_parsed(&self, path: &str) -> bool {
         supports(path)
             && self.paths.get(path).is_some_and(|file| {
-                let facts = &self.files[*file].1;
+                let facts = self.states[*file];
                 facts.valid && !facts.partial && !facts.definitions_only
             })
     }
@@ -1779,7 +2102,7 @@ impl NavigationIndex {
     pub fn has_complete_syntax(&self, path: &str) -> bool {
         supports(path)
             && self.paths.get(path).is_some_and(|file| {
-                let facts = &self.files[*file].1;
+                let facts = self.states[*file];
                 facts.valid && !facts.partial
             })
     }
@@ -1790,11 +2113,31 @@ impl NavigationIndex {
         &self.files[reference.file].0
     }
     pub fn get(&self, reference: DefinitionRef) -> &Definition {
-        &self.files[reference.file].1.definitions[reference.definition]
+        // A reference comes from this index, so its definition is there
+        // unless the file's saved facts could not be unpacked.
+        static MISSING: OnceLock<Definition> = OnceLock::new();
+        self.facts(reference.file)
+            .definitions
+            .get(reference.definition)
+            .unwrap_or_else(|| {
+                MISSING.get_or_init(|| Definition {
+                    name: String::new(),
+                    qualified: String::new(),
+                    container: None,
+                    start_line: 0,
+                    end_line: 0,
+                    complete: false,
+                    kind: DefinitionKind::Function,
+                    exports: Vec::new(),
+                    start_byte: 0,
+                    end_byte: 0,
+                    namespace: Namespace::Value,
+                })
+            })
     }
     /// Every definition with this exact leaf name, in path order.
     pub fn lookup(&self, name: &str) -> &[DefinitionRef] {
-        self.by_name.get(name).map_or(&[], Vec::as_slice)
+        self.by_name.get(name)
     }
     /// Definitions whose qualified name is `qualified` or ends with `.qualified`:
     /// `Server.handle` finds `NextNodeServer.handle`, never `handle` alone.
@@ -1819,22 +2162,35 @@ impl NavigationIndex {
     /// match exists. Names that differ only by case are all returned.
     pub fn lookup_insensitive(&self, name: &str) -> Vec<DefinitionRef> {
         let lower = name.to_ascii_lowercase();
-        let mut names = vec![];
-        if self.by_name.contains_key(&lower) {
-            names.push(lower.clone());
-        }
-        if let Some(others) = self.by_lower.get(&lower) {
-            names.extend(others.iter().cloned());
-        }
-        names
+        let lowered = |number: u32| {
+            self.by_name
+                .name(number as usize)
+                .bytes()
+                .map(|byte| byte.to_ascii_lowercase())
+        };
+        // Every name that lowers to `lower`, in the order they were entered.
+        let from = self
+            .by_lower
+            .partition_point(|&number| lowered(number).cmp(lower.bytes()).is_lt());
+        let alike = self.by_lower[from..]
             .iter()
-            .flat_map(|name| self.lookup(name).iter().copied())
+            .copied()
+            .take_while(|&number| lowered(number).eq(lower.bytes()));
+        // The name that is all lower case already comes first.
+        let exact = self.by_name.number(&lower);
+        exact
+            .into_iter()
+            .chain(
+                alike
+                    .map(|number| number as usize)
+                    .filter(|number| Some(*number) != exact),
+            )
+            .flat_map(|number| self.by_name.values(number).iter().copied())
             .collect()
     }
     pub fn definition(&self, path: &str, line: usize) -> Option<&Definition> {
         let file = *self.paths.get(path)?;
-        self.files[file]
-            .1
+        self.facts(file)
             .definitions
             .iter()
             .filter(|d| d.start_line <= line && line <= d.end_line)
@@ -1842,23 +2198,22 @@ impl NavigationIndex {
     }
     fn resolve(&self, file: usize, reference: &Reference) -> Option<(usize, usize)> {
         match reference.target {
-            BindingTarget::Definition(definition) => self.files[file]
-                .1
+            BindingTarget::Definition(definition) => self
+                .facts(file)
                 .definitions
                 .get(definition)
                 .map(|_| (file, definition)),
             BindingTarget::Import(import) => {
-                let import = self.files[file].1.imports.get(import)?;
+                let import = self.facts(file).imports.get(import)?;
                 if import.type_only && reference.namespace == Namespace::Value {
                     return None;
                 }
                 let target = self.module(file, &import.specifier)?;
-                if !self.files[target].1.valid {
+                if !self.facts(target).valid {
                     return None;
                 }
                 let mut definitions =
-                    self.files[target]
-                        .1
+                    self.facts(target)
                         .definitions
                         .iter()
                         .enumerate()
@@ -1942,8 +2297,8 @@ impl NavigationIndex {
                 format!("{directory}/tsconfig.json")
             };
             if let Some(i) = self.paths.get(&path) {
-                return self.files[*i]
-                    .1
+                return self
+                    .facts(*i)
                     .config
                     .as_ref()
                     .map(|config| (self.files[*i].0.as_str(), config));
@@ -1967,14 +2322,14 @@ impl NavigationIndex {
         };
         let mut candidates = vec![];
         let mut seen = BTreeSet::new();
-        for (id, reference) in self.files[file].1.references.iter().enumerate() {
+        for (id, reference) in self.facts(file).references.iter().enumerate() {
             if !(start_line..=end_line).contains(&reference.line) {
                 continue;
             }
             let Some((target_file, target_definition)) = self.resolve(file, reference) else {
                 continue;
             };
-            let definition = &self.files[target_file].1.definitions[target_definition];
+            let definition = &self.facts(target_file).definitions[target_definition];
             if target_file == file
                 && definition.start_line <= end_line
                 && definition.end_line >= start_line
@@ -1997,50 +2352,53 @@ impl NavigationIndex {
         // Only true call expressions become callers; a mention, type annotation,
         // or method receiver is not evidence of invoking the winning function.
         let mut remaining = 2048usize;
-        for (id, definition) in
-            self.files[file]
-                .1
-                .definitions
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| {
-                    d.kind == DefinitionKind::Function
-                        && d.start_line <= end_line
-                        && d.end_line >= start_line
-                })
+        for (id, definition) in self
+            .facts(file)
+            .definitions
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.kind == DefinitionKind::Function
+                    && d.start_line <= end_line
+                    && d.end_line >= start_line
+            })
         {
             let names = std::iter::once(&definition.name)
                 .chain(definition.exports.iter())
                 .collect::<BTreeSet<_>>();
             for (source_file, reference_id) in names
                 .into_iter()
-                .flat_map(|name| self.incoming.get(name).into_iter().flatten())
+                .flat_map(|name| self.incoming.get(name.as_str()))
+                .map(|&(file, reference)| (file as usize, reference as usize))
             {
                 if remaining == 0 {
                     break;
                 }
                 remaining -= 1;
-                let reference = &self.files[*source_file].1.references[*reference_id];
-                if self.resolve(*source_file, reference) != Some((file, id)) {
+                // Absent only if this file's saved facts could not be unpacked.
+                let Some(reference) = self.facts(source_file).references.get(reference_id) else {
+                    continue;
+                };
+                if self.resolve(source_file, reference) != Some((file, id)) {
                     continue;
                 }
                 let Some(caller) = reference.caller else {
                     continue;
                 };
-                let caller_definition = &self.files[*source_file].1.definitions[caller];
-                if *source_file == file
+                let caller_definition = &self.facts(source_file).definitions[caller];
+                if source_file == file
                     && caller_definition.start_line <= end_line
                     && caller_definition.end_line >= start_line
                 {
                     continue;
                 }
-                if !seen.insert((*source_file, caller)) {
+                if !seen.insert((source_file, caller)) {
                     continue;
                 }
                 candidates.push(self.related_edge(
                     &Edge {
-                        source_file: *source_file,
-                        reference: *reference_id,
+                        source_file,
+                        reference: reference_id,
                         target_file: file,
                         definition: id,
                     },
@@ -2095,14 +2453,20 @@ impl NavigationIndex {
         candidates
     }
     fn related_edge(&self, edge: &Edge, relation: Relation) -> Related {
-        let source = &self.files[edge.source_file];
+        let source = (
+            &self.files[edge.source_file].0,
+            self.facts(edge.source_file),
+        );
         let reference = &source.1.references[edge.reference];
-        let target = &self.files[edge.target_file];
+        let target = (
+            &self.files[edge.target_file].0,
+            self.facts(edge.target_file),
+        );
         let target_definition = &target.1.definitions[edge.definition];
         let (path, definition) = if relation == Relation::Definition {
-            (&target.0, target_definition)
+            (target.0, target_definition)
         } else {
-            (&source.0, &source.1.definitions[reference.caller.unwrap()])
+            (source.0, &source.1.definitions[reference.caller.unwrap()])
         };
         Related {
             path: path.clone(),

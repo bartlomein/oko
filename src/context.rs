@@ -235,6 +235,51 @@ fn patterns() -> &'static Patterns {
     })
 }
 
+/// The names `text`, a chunk of the file at `path`, may define: a cheap
+/// declaration-only filter. Comments and string literals can overmatch; the
+/// snapshot lexer validates. Each name is a whole ASCII identifier.
+///
+/// The saved index records these names for every file, so a definition
+/// lookup knows which files to read. A change to what this finds needs a new
+/// cache format number.
+pub(crate) fn candidate_names<'t>(path: &str, text: &'t str) -> impl Iterator<Item = &'t str> {
+    let known = language(path) != Language::Other;
+    let typed = matches!(
+        path.rsplit('.').next(),
+        Some("java" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp")
+    );
+    let names = |captures: regex::Captures<'t>| {
+        (1..captures.len())
+            .filter_map(|group| captures.get(group))
+            .map(|name| name.as_str())
+            .collect::<Vec<_>>()
+    };
+    known
+        .then(|| patterns().candidate_declaration.captures_iter(text))
+        .into_iter()
+        .flatten()
+        .flat_map(names)
+        .chain(
+            (known && typed)
+                .then(|| patterns().candidate_typed.captures_iter(text))
+                .into_iter()
+                .flatten()
+                .flat_map(names),
+        )
+}
+
+/// The names of the declarations a reading of the whole file finds: those
+/// of the snapshot a definition lookup takes of it. The saved index records
+/// them beside the candidates, as it does those.
+pub(crate) fn declaration_names(path: &str, chunks: &[Chunk]) -> Vec<String> {
+    let chunks: Vec<&Chunk> = chunks.iter().collect();
+    Snapshot::new(path, &chunks)
+        .declarations
+        .into_iter()
+        .map(|declaration| declaration.name)
+        .collect()
+}
+
 /// Remove comments and string contents without changing line or byte positions.
 /// Ignoring template interpolation is conservative: it can miss references, but
 /// does not pretend text within a string is an actual declaration.
@@ -2113,7 +2158,7 @@ fn build_packet_limited(
         .collect::<HashSet<_>>();
     let mut definitions: BTreeMap<String, Vec<(String, Declaration)>> = BTreeMap::new();
     if !references.is_empty() {
-        definitions = definitions_named(&wanted_names, &by_path, &mut snapshots);
+        definitions = definitions_named(corpus, &wanted_names, &by_path, &mut snapshots);
     }
     add_lexical_definitions(
         &mut packet,
@@ -2461,37 +2506,44 @@ fn collect_references(
 /// Finds, in every file of the corpus, the declarations whose name is one of
 /// `wanted_names`, taking a snapshot of each file that may hold one.
 fn definitions_named<'a>(
+    corpus: &'a [Chunk],
     wanted_names: &HashSet<String>,
     by_path: &BTreeMap<&'a str, Vec<&'a Chunk>>,
     snapshots: &mut HashMap<&'a str, Snapshot<'a>>,
 ) -> BTreeMap<String, Vec<(String, Declaration)>> {
     let mut definitions: BTreeMap<String, Vec<(String, Declaration)>> = BTreeMap::new();
+    // A snapshot's records list each file's candidate names and the names of
+    // its declarations, so the files to look at are known without reading
+    // any text. A name that is not a plain identifier is never among them.
+    let plain = |name: &&str| {
+        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
+    let defining: Option<HashMap<&str, bool>> = crate::search::chunks_defining_any(
+        corpus,
+        wanted_names.iter().map(String::as_str).filter(plain),
+    )
+    .map(|runs| {
+        runs.iter()
+            .map(|(run, declares)| (run[0].path.as_str(), *declares))
+            .collect()
+    });
     for (&path, chunks) in by_path {
-        let typed = matches!(
-            path.rsplit('.').next(),
-            Some("java" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp")
-        );
-        // Cheap declaration-only prefilter. Comments and string literals
-        // can overmatch here; the full snapshot lexer validates candidates.
-        let has_definition = |chunk: &&Chunk| {
-            let named = |capture: regex::Captures<'_>| {
-                capture
-                    .iter()
-                    .skip(1)
-                    .flatten()
-                    .any(|name| wanted_names.contains(name.as_str()))
-            };
-            patterns()
-                .candidate_declaration
-                .captures_iter(&chunk.text)
-                .any(named)
-                || (typed
-                    && patterns()
-                        .candidate_typed
-                        .captures_iter(&chunk.text)
-                        .any(named))
+        let defines = match &defining {
+            // A file with a candidate but no declaration of a wanted name
+            // has nothing to add, unless the snapshot already taken of it
+            // knows declarations that a plain reading does not.
+            Some(defining) => defining
+                .get(path)
+                .is_some_and(|declares| *declares || snapshots.contains_key(path)),
+            // No records: read in passing. Only a file that may define a
+            // wanted name keeps its text, in the snapshot taken of it below.
+            None => crate::search::passing_texts(chunks.iter().copied())
+                .iter()
+                .any(|(_, text)| {
+                    candidate_names(path, text).any(|name| wanted_names.contains(name))
+                }),
         };
-        if language(path) == Language::Other || !chunks.iter().any(has_definition) {
+        if !defines {
             continue;
         }
         let snapshot = snapshots

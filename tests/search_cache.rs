@@ -114,7 +114,7 @@ fn unchanged_memory_and_restarted_caches_reuse_all_preparation() {
 
 #[cfg(unix)]
 #[test]
-fn aged_unchanged_sources_skip_content_reads_but_restart_validates_again() {
+fn aged_unchanged_sources_skip_content_reads_also_after_a_restart() {
     let fixture = Fixture::new();
     fixture.populate();
     // Age before capture: a recently captured source must not become reusable
@@ -122,47 +122,153 @@ fn aged_unchanged_sources_skip_content_reads_but_restart_validates_again() {
     std::thread::sleep(std::time::Duration::from_millis(2100));
     let mut cache = fixture.cache();
     let cold = assert_fresh(&mut cache, fixture.root.path());
+    // Nothing is remembered yet, so every file is read.
     assert_eq!(cold.timings.read_files, 3);
     assert_eq!(cold.timings.reused_contents, 0);
-    assert_eq!(cold.timings.validation, "full");
-    let warm = assert_fresh(&mut cache, fixture.root.path());
-    if warm.timings.fallback_reason.is_some()
-        || matches!(
-            warm.timings.validation_reason.as_str(),
-            "unsupported-filesystem" | "watcher-starting" | "startup"
-        )
-    {
-        // Unsupported filesystems/backends must remain correct through full reads.
-        assert_eq!(warm.timings.validation, "full");
-        assert_eq!(warm.timings.read_files, 3);
-        assert_eq!(warm.timings.reused_contents, 0);
-    } else {
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(warm.timings.validation, "incremental");
-        let precise_timestamps = ["src/archive.rs", "src/store.ts", "docs/storage.md"]
-            .iter()
-            .all(|path| {
-                fs::metadata(fixture.root.path().join(path))
-                    .unwrap()
-                    .ctime_nsec()
-                    > 0
-            });
-        if precise_timestamps {
-            assert_eq!(warm.timings.read_files, 0);
-            assert_eq!(warm.timings.reused_contents, 3);
+    use std::os::unix::fs::MetadataExt;
+    let precise_timestamps = ["src/archive.rs", "src/store.ts", "docs/storage.md"]
+        .iter()
+        .all(|path| {
+            fs::metadata(fixture.root.path().join(path))
+                .unwrap()
+                .ctime_nsec()
+                > 0
+        });
+    // A capture trusts stamps while its watcher starts, with events, and in
+    // a new process that starts from the stamps saved with the index.
+    let unchanged = |loaded: &CachedWorkspace| {
+        if loaded.timings.fallback_reason.is_some()
+            || loaded.timings.validation_reason == "unsupported-filesystem"
+        {
+            // Unsupported filesystems/backends must remain correct through full reads.
+            assert_eq!(loaded.timings.validation, "full");
+            assert_eq!(loaded.timings.read_files, 3);
+            assert_eq!(loaded.timings.reused_contents, 0);
+        } else if precise_timestamps {
+            assert_ne!(loaded.timings.validation, "full");
+            assert_eq!(loaded.timings.read_files, 0);
+            assert_eq!(loaded.timings.reused_contents, 3);
         } else {
             // Zero subsecond change times cannot authorize metadata-only reuse.
-            assert!(warm.timings.read_files > 0);
-            assert_eq!(warm.timings.read_files + warm.timings.reused_contents, 3);
+            assert!(loaded.timings.read_files > 0);
+            assert_eq!(
+                loaded.timings.read_files + loaded.timings.reused_contents,
+                3
+            );
         }
-    }
+    };
+    let warm = assert_fresh(&mut cache, fixture.root.path());
+    unchanged(&warm);
     assert!(Arc::ptr_eq(&cold.snapshot, &warm.snapshot));
 
     let restarted = assert_fresh(&mut fixture.cache(), fixture.root.path());
-    assert_eq!(restarted.timings.read_files, 3);
-    assert_eq!(restarted.timings.reused_contents, 0);
-    assert_eq!(restarted.timings.validation, "full");
+    unchanged(&restarted);
     assert_eq!(restarted.timings.rebuilt_files, 0);
+    assert_eq!(restarted.timings.status, "disk");
+}
+
+/// The one saved index in the fixture's cache folder.
+#[cfg(unix)]
+fn saved_index(fixture: &Fixture) -> std::path::PathBuf {
+    fs::read_dir(fixture.disk.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "db"))
+        .expect("a saved index")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restart_reads_only_the_files_that_changed_while_it_was_down() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    fixture.populate();
+    fixture.write("src/removed.rs", "pub fn soon_removed() {}\n");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let first = assert_fresh(&mut fixture.cache(), fixture.root.path());
+    assert_eq!(first.timings.read_files, 4);
+    if first.timings.validation_reason == "unsupported-filesystem"
+        || fs::metadata(fixture.root.path().join("src/store.ts"))
+            .unwrap()
+            .ctime_nsec()
+            == 0
+    {
+        return;
+    }
+    // While no process runs: one edit, one new file, one removal.
+    fixture.write(
+        "src/archive.rs",
+        "pub fn verify_archive_checksum() {\n    recover_snapshot_transaction();\n}\n",
+    );
+    fixture.write("src/added.rs", "pub fn persist_snapshot_added() {}\n");
+    fs::remove_file(fixture.root.path().join("src/removed.rs")).unwrap();
+    let restarted = assert_fresh(&mut fixture.cache(), fixture.root.path());
+    assert_eq!(
+        restarted.timings.read_files, 2,
+        "the edited and the new file"
+    );
+    assert_eq!(restarted.timings.reused_contents, 2);
+    assert_eq!(restarted.timings.rebuilt_files, 2);
+    assert_eq!(restarted.timings.reused_files, 2);
+    assert!(!paths(restarted.snapshot.chunks()).contains(&"src/removed.rs"));
+    // Their stamps were moments old when captured, too fresh to tell a later
+    // write apart, so they were not saved and both are read once more.
+    let again = assert_fresh(&mut fixture.cache(), fixture.root.path());
+    assert_eq!(again.timings.read_files, 2);
+    assert_eq!(again.timings.rebuilt_files, 0);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let aged = assert_fresh(&mut fixture.cache(), fixture.root.path());
+    assert_eq!(aged.timings.read_files, 2);
+    let settled = assert_fresh(&mut fixture.cache(), fixture.root.path());
+    assert_eq!(settled.timings.read_files, 0);
+    assert_eq!(settled.timings.reused_contents, 4);
+    assert_eq!(settled.timings.status, "disk");
+}
+
+#[cfg(unix)]
+#[test]
+fn damaged_saved_text_is_noticed_when_read_and_every_file_is_read_again() {
+    let fixture = Fixture::new();
+    fixture.populate();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert_fresh(&mut fixture.cache(), fixture.root.path());
+    let of = |path: &str| format!("(SELECT digest FROM files WHERE path = '{path}')");
+    for damage in [
+        format!(
+            "UPDATE texts SET text = x'00' WHERE digest = {}",
+            of("src/store.ts")
+        ),
+        // Well-formed text of another file: its checksum does not match.
+        format!(
+            "UPDATE texts SET text = (SELECT text FROM texts WHERE digest = {})
+             WHERE digest = {}",
+            of("docs/storage.md"),
+            of("src/archive.rs")
+        ),
+        format!("DELETE FROM texts WHERE digest = {}", of("src/store.ts")),
+    ] {
+        rusqlite::Connection::open(saved_index(&fixture))
+            .unwrap()
+            .execute(&damage, [])
+            .unwrap();
+        // A restart reads no file and no saved text, so it cannot know yet.
+        let mut cache = fixture.cache();
+        let restarted = cache.load(fixture.root.path()).unwrap();
+        assert_eq!(restarted.timings.read_files, 0, "{damage}");
+        // Reading the text notices, and counts it for the request to see.
+        let failures = oko::search::text_failures();
+        let fresh = workspace_chunks(fixture.root.path()).unwrap();
+        assert_ne!(restarted.snapshot.chunks(), fresh.as_slice(), "{damage}");
+        assert!(oko::search::text_failures() > failures, "{damage}");
+        // The next load reads every file and saves every text again.
+        let reloaded = assert_fresh(&mut cache, fixture.root.path());
+        assert_eq!(reloaded.timings.read_files, 3, "{damage}");
+        assert_eq!(reloaded.timings.reused_contents, 0, "{damage}");
+        let healed = assert_fresh(&mut fixture.cache(), fixture.root.path());
+        assert_eq!(healed.timings.read_files, 0, "{damage}");
+        assert_eq!(healed.timings.reused_contents, 3, "{damage}");
+    }
 }
 
 #[test]
@@ -636,9 +742,11 @@ fn competing_publishers_and_stale_instances_keep_results_current() {
         "export function cancelSnapshot() { rollback(); }\n",
     );
     assert_fresh(&mut fixture.cache(), fixture.root.path());
+    // The other instance saved the changed file's record: this one reads
+    // the saved index again and has nothing to rebuild.
     let updated = assert_fresh(&mut stale, fixture.root.path());
-    assert_eq!(updated.timings.rebuilt_files, 1);
-    assert_eq!(updated.timings.reused_files, 2);
+    assert_eq!(updated.timings.rebuilt_files, 0);
+    assert_eq!(updated.timings.reused_files, 3);
     assert_fresh(&mut fixture.cache(), fixture.root.path());
 }
 

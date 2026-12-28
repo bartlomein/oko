@@ -78,18 +78,33 @@ search scope in memory. Every search still discovers eligible files, so deletion
 renames, ignore-rule changes, and branch changes are reconciled with the current
 workspace. Different search directories have separate cache identities.
 Larger scopes use up to four file readers. Unchanged files reuse cached chunk
-boundaries, and an unchanged workspace also reuses corpus ranking statistics.
+boundaries. With a disk cache, a search reads from it what it needs: the word
+lists of the question's own words, and the text and syntax facts of the files it
+looks into. These are kept there rather than in memory; what was read stays in
+memory while the search runs and is let go once it adds up (32 MiB of text, about
+64 MiB of facts). Ranking counts are
+exact: they are taken from the word lists a search reads and from a small
+record kept in memory for each file. Without a disk cache everything is held in
+memory, as before.
 File preparation also uses up to four workers for larger scopes. JavaScript and
 TypeScript syntax facts are cached per file; edits invalidate those facts, while
 relationships are resolved against the current snapshot. Fresh-process
 disk loading runs alongside the source scan; memory reuse skips disk loading.
-The first request in a process reads and hashes current files, even when a disk
-cache exists. Repeated searches in the same MCP process can reuse captured source
-for unchanged files on supported local macOS/Linux filesystems: filesystem events
-flag changes, while file identity, size, modification time, and Unix change time
-are checked on every request. Changed or
-uncertain files are read again. Watcher failures and periodic verification trigger
-full content checks (at least every 30 seconds when queried); unsupported metadata
+The disk cache holds each file's text, the word lists, and each file's stamp:
+file identity, size, modification time, and Unix change time. A search that is
+still running when a file changes, in this process or another, keeps reading
+the text, facts and word lists it started with: superseded ones stay in the cache for
+fifteen minutes. If something in the cache cannot be read back, the cache is
+deleted and built again from the files, and the search is answered again. On supported local macOS/Linux
+filesystems the first request in a process compares every file with its saved
+stamp and reads only the files whose stamp differs; the rest come from the saved
+text. Repeated searches in the same MCP process do the same against what they
+captured, with filesystem events flagging changes as well. A stamp less than two
+seconds old when it was captured is not trusted, so that file is read again.
+Changed or uncertain files are read again. Watcher failures and periodic verification trigger
+full content checks (at least every two minutes when queried, in folders of fewer
+than 20,000 files; larger folders compare every file's stamp instead, also after
+lost events); unsupported metadata
 uses full checks as well. Remote or unrecognized filesystems and other platforms
 retain full reads. Watcher events alone are never proof that a file is unchanged.
 Each request uses one captured
@@ -116,11 +131,14 @@ See [startup preparation](mcp.md#startup-preparation).
 
 ## Memory
 
-Oko keeps its index of a folder in memory. The index may take up to a quarter
-of the computer's memory, and never less than 1 GiB; the folders of one server
-share that amount. A normal project is far below it, and nothing changes.
+Oko keeps most of its index of a folder in the disk cache and a small part in
+memory. It needs the most memory while it first builds the index, which it does
+a batch of files at a time. That may take up to a quarter of the computer's
+memory, and never less than 1 GiB; the folders of one server share that amount.
+A normal project is far below it, and nothing changes. The saved index of one
+folder may grow to 4 GiB, which is about 200,000 source files.
 
-A folder that does not fit is searched in part. Kept first: code in a language
+A folder that does not fit in either is searched in part. Kept first: code in a language
 Oko parses, then other text, then data files, then installed libraries
 (`node_modules`, `.venv`, `venv`, `site-packages`, `__pycache__`); within each,
 files nearer the top of the folder. The first line of an answer says how many
@@ -128,10 +146,11 @@ files were left out, so the agent knows to use grep for the rest. Searching a
 subfolder (`directory`) gives that subfolder the whole budget.
 
 Set `OKO_MEMORY_BUDGET_MB` in the process environment to change the amount, in
-MiB; `0` removes the limit. It is not read from `.env`. The amount is an
-estimate of what the index takes (about 6 bytes for each byte of source, plus
-90 KiB a file), not a hard cap on the process: in a folder of millions of
-files, listing the files takes memory and time of its own on every search.
+MiB; `0` removes the limit on memory (the saved index keeps its own). It is not
+read from `.env`. The amount is an estimate of what building the index takes
+(about two and a half bytes for each byte of source, plus 24 KiB a file), not a
+hard cap on the process: in a folder of millions of files, listing the files
+takes memory and time of its own on every search.
 
 Set `OKO_JEV_TIMEOUT_MS` (500–10000, default 4000 with Jev) to change how long
 an MCP search waits for the ranking model before returning labelled keyword
@@ -158,8 +177,9 @@ question, so keep it private. This setting is not read from `.env`.
 JSON cache timings distinguish preparation reuse (`reusedFiles`, `rebuiltFiles`)
 from source I/O (`readFiles`, `reusedContents`). `readFiles` counts paths attempted,
 including files rejected by the text/size checks. `validation` and
-`validationReason` explain whether a request checked all contents or reused
-unchanged captures. These fields help distinguish cold-start cost from repeated
+`validationReason` explain whether a request checked all contents (`full`),
+compared stamps without filesystem events as a fresh process does (`stamps`), or
+reused unchanged captures with events (`incremental`). These fields help distinguish cold-start cost from repeated
 MCP searches.
 
 For a local release build instead of installation, run

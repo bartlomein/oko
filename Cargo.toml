@@ -15,9 +15,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 keyring = "4.2"
 libc = "0.2"
+lz4_flex = "0.11"
 memchr = "2"
 notify = "8.2"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rmcp = { version = "3.4", default-features = false, features = ["server", "macros", "transport-io", "client"] }

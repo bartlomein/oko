@@ -45,7 +45,7 @@ impl ContextPacket {
             if started.elapsed() > super::step_budget(50) || !nav.has_complete_syntax(&path) {
                 continue;
             }
-            let chunks: Vec<_> = corpus.iter().filter(|c| c.path == path).collect();
+            let chunks: Vec<_> = crate::search::file_chunks(corpus, &path).collect();
             if chunks.iter().map(|c| c.text.len()).sum::<usize>()
                 > crate::navigation::PARSED_FILE_BYTES * 2
             {
@@ -244,7 +244,7 @@ mod tests {
             path: path.into(),
             start_line: d.start_line,
             end_line: d.end_line,
-            text: text.clone(),
+            text: text.clone().into(),
             lexical_score: 0.0,
         };
         let mut p = build_packet(std::slice::from_ref(&c), &[(picked, 0.99)], "");

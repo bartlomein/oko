@@ -293,13 +293,16 @@ fn references_are_bounded_and_count_files_not_overlapping_chunks() {
         document("notes.md", "parse_ledger()"),
     ];
     let corpus = PreparedCorpus::new(&chunks);
-    assert!((corpus.chunks[0].symbols[0].reference_weight - (1.0 + 2.0_f64.ln())).abs() < 1e-12);
+    assert!(
+        (corpus.tables().chunks[0].symbols[0].reference_weight - (1.0 + 2.0_f64.ln())).abs()
+            < 1e-12
+    );
     let mut many = chunks.to_vec();
     for i in 0..100 {
         many.push(document(&format!("caller{i}.rs"), "parse_ledger();"));
     }
     assert_eq!(
-        PreparedCorpus::new(&many).chunks[0].symbols[0].reference_weight,
+        PreparedCorpus::new(&many).tables().chunks[0].symbols[0].reference_weight,
         3.0
     );
 }
@@ -316,11 +319,11 @@ fn common_helper() {}",
         many.push(document(&format!("caller{i}.rs"), "common_helper();"));
     }
     let prepared = PreparedCorpus::new(&many);
-    let terms = vec![stemmer("ledger")];
-    let scores: Vec<_> = prepared.chunks[0]
+    let terms = vec![known_word(&stemmer("ledger"))];
+    let scores: Vec<_> = prepared.tables().chunks[0]
         .symbols
         .iter()
-        .map(|s| s.reference_weight * prepared.symbol_stats.score(&s.field, &terms))
+        .map(|s| s.reference_weight * prepared.tables().symbol_stats.score(&s.field, &terms))
         .collect();
     assert!(scores[0] > 0.0);
     assert_eq!(scores[1], 0.0);
@@ -334,7 +337,13 @@ fn prose_and_unknown_languages_keep_content_and_path_fallback() {
         document("ledger/data.json", r#"{"operation":"parse"}"#),
     ];
     let prepared = PreparedCorpus::new(&chunks);
-    assert!(prepared.chunks.iter().all(|c| c.symbols.is_empty()));
+    assert!(
+        prepared
+            .tables()
+            .chunks
+            .iter()
+            .all(|c| c.symbols.is_empty())
+    );
     let ranked = rank_lexically(&chunks, "parse ledger");
     assert_eq!(ranked.len(), 3);
     assert!(ranked.iter().all(|c| c.lexical_score.is_finite()));
@@ -364,13 +373,19 @@ fn declaration_symbols_cover_types_and_annotated_arrows() {
         ("mod.rb", "module Discourse", "Discourse"),
     ];
     for (path, line, name) in cases {
-        let symbols = &PreparedCorpus::new(&[document(path, line)]).chunks[0].symbols;
+        let prepared = PreparedCorpus::new(&[document(path, line)]);
+        let symbols = &prepared.tables().chunks[0].symbols;
         assert!(
-            symbols.iter().any(|s| s.name == name),
+            symbols
+                .iter()
+                .any(|s| word_name(s.name).as_deref() == Some(name)),
             "{path}: {line:?} should declare {name}, found {:?}",
-            symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+            symbols
+                .iter()
+                .map(|s| word_name(s.name))
+                .collect::<Vec<_>>()
         );
     }
     let none = PreparedCorpus::new(&[document("app.ts", "  return renderToHTMLOrFlight(req);")]);
-    assert!(none.chunks[0].symbols.is_empty());
+    assert!(none.tables().chunks[0].symbols.is_empty());
 }

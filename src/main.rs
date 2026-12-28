@@ -280,7 +280,7 @@ impl CodeResult {
             start_line: chunk.start_line,
             end_line: chunk.end_line,
             score,
-            text: chunk.text.clone(),
+            text: chunk.text.to_string(),
         }
     }
     /// A copy of the result as a chunk.
@@ -289,7 +289,7 @@ impl CodeResult {
             path: self.path.clone(),
             start_line: self.start_line,
             end_line: self.end_line,
-            text: self.text.clone(),
+            text: self.text.clone().into(),
             lexical_score: 0.0,
         }
     }
@@ -300,7 +300,7 @@ impl CodeResult {
                 path: self.path,
                 start_line: self.start_line,
                 end_line: self.end_line,
-                text: self.text,
+                text: self.text.into(),
                 lexical_score: 0.0,
             },
             self.score,
@@ -1394,7 +1394,18 @@ fn main() {
             };
             json!({"name": name, "version": env!("CARGO_PKG_VERSION")})
         });
-        let outcome = run();
+        let outcome = run().and_then(|()| {
+            // The server and the hook answer again by themselves. A one-shot
+            // command has printed its answer already.
+            let answers_again = matches!(env::args().nth(1).as_deref(), Some("mcp" | "hook"));
+            if !answers_again && oko::search::text_failures() > 0 {
+                bail!(
+                    "Part of Oko's saved index could not be read, so this answer may be \
+                     incomplete. The saved index repairs itself: run the command again."
+                );
+            }
+            Ok(())
+        });
         oko::diagnostics::event("command.outcome", || json!({"success": outcome.is_ok()}));
         outcome
     };

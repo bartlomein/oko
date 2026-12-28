@@ -675,7 +675,7 @@ fn type_only_import_never_creates_value_dependency() {
     let related = index.related("main.ts", 2, 2, "decode cursor", 2);
     assert_eq!(related.len(), 1);
     assert_eq!(related[0].kind, DefinitionKind::Type);
-    let facts = &index.files[*index.paths.get("main.ts").unwrap()].1;
+    let facts = index.files[*index.paths.get("main.ts").unwrap()].1.facts();
     assert!(!facts.references.iter().any(|r| r.is_call));
 }
 #[test]
@@ -898,4 +898,98 @@ fn descriptive_caller_does_not_displace_direct_runtime_evidence() {
     let explicit = index.related("src/decode.ts", 2, 5, "show queryStreamEvents", 2);
     assert_eq!(explicit[0].name, "queryStreamEvents");
     assert_eq!(explicit[0].relation, Relation::Caller);
+}
+
+#[test]
+fn packed_facts_unpack_on_use_and_damaged_ones_read_as_a_file_without_facts() {
+    let text = "export function decode() { return helper(); }\nfunction helper() { return 1; }\n";
+    let facts = NavigationPreparer::default().prepare("main.ts", text);
+    assert!(facts.valid && facts.definitions.len() == 2);
+    let packed = PackedFacts::pack(&facts);
+    assert_eq!(packed.summary(), facts.summary());
+    assert!(packed.matches_captured_source(text.len(), &Sha256::digest(text.as_bytes()).into()));
+    assert!(!packed.matches_captured_source(text.len() + 1, &[0; 32]));
+    assert_eq!(packed.facts().definitions.len(), 2);
+    let (summary, saved) = packed.saved();
+    let restored = PackedFacts::from_saved(summary.to_vec(), saved.to_vec());
+    assert_eq!(
+        serde_json::to_value(restored.facts()).unwrap(),
+        serde_json::to_value(&facts).unwrap()
+    );
+
+    // The summary says two definitions; the facts will not unpack.
+    let damaged = Arc::new(PackedFacts::from_saved(summary.to_vec(), vec![0xff; 9]));
+    let index = NavigationIndex::new_packed([("main.ts", damaged)]);
+    assert!(index.is_parsed("main.ts"));
+    let found = index.lookup("decode");
+    assert_eq!(found.len(), 1);
+    // Nothing panics; the file reads as one without facts.
+    assert_eq!(index.get(found[0]).name, "");
+    assert!(index.definitions("main.ts").is_empty());
+    assert!(index.definition("main.ts", 1).is_none());
+    assert!(
+        index
+            .related("main.ts", 1, 2, "decode helper", 4)
+            .is_empty()
+    );
+    assert_eq!(index.all_definitions().count(), 0);
+    // Facts that unpack but are not well formed are refused too.
+    let mut broken = facts.clone();
+    broken.definitions[0].end_line = usize::MAX;
+    let refused = PackedFacts::pack(&broken);
+    assert!(refused.facts().definitions.is_empty());
+}
+
+#[test]
+fn names_that_differ_only_by_case_are_found_lower_case_first_then_as_entered() {
+    let mut preparer = NavigationPreparer::default();
+    let files = [
+        (
+            "a.ts",
+            "export function fooBar() {}\nexport function FOOBAR() {}\nexport function other() {}\n",
+        ),
+        ("b.ts", "export function foobar() {}\nexport function fooBar() {}\n"),
+        ("c.ts", "export function FooBar() {}\n"),
+    ]
+    .map(|(path, source)| (path, preparer.prepare(path, source)));
+    let index = NavigationIndex::new(files.iter().map(|(path, facts)| (*path, facts)));
+    let found = |refs: &[DefinitionRef]| -> Vec<(String, String)> {
+        refs.iter()
+            .map(|reference| {
+                (
+                    index.path(*reference).to_owned(),
+                    index.get(*reference).name.clone(),
+                )
+            })
+            .collect()
+    };
+    let pair = |path: &str, name: &str| (path.to_owned(), name.to_owned());
+    // An exact name: its definitions in path order.
+    assert_eq!(
+        found(index.lookup("fooBar")),
+        [pair("a.ts", "fooBar"), pair("b.ts", "fooBar")]
+    );
+    assert!(index.lookup("foo").is_empty());
+    assert!(index.lookup("fooBarBaz").is_empty());
+    assert!(index.lookup("").is_empty());
+    // Ignoring case: the all-lower-case name first, then the others in the
+    // order they first appear.
+    for asked in ["FooBAR", "foobar", "FOOBAR"] {
+        assert_eq!(
+            found(&index.lookup_insensitive(asked)),
+            [
+                pair("b.ts", "foobar"),
+                pair("a.ts", "fooBar"),
+                pair("b.ts", "fooBar"),
+                pair("a.ts", "FOOBAR"),
+                pair("c.ts", "FooBar"),
+            ],
+            "{asked}"
+        );
+    }
+    assert_eq!(
+        found(&index.lookup_insensitive("OTHER")),
+        [pair("a.ts", "other")]
+    );
+    assert!(index.lookup_insensitive("foo").is_empty());
 }

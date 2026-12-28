@@ -256,7 +256,8 @@ mod tests {
                 .skip(start - 1)
                 .take(end - start + 1)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         }
     }
@@ -327,7 +328,7 @@ mod tests {
         );
         let full = slice("a.py", SOURCE, 1, SOURCE.split('\n').count());
         let mut conflict = full.clone();
-        conflict.text = conflict.text.replace("class First:", "class Other:");
+        conflict.text = conflict.text.replace("class First:", "class Other:").into();
         assert!(
             !PythonScopes::new(&[full, conflict], &wanted).only_other_methods(&b, &a, "_helper")
         );

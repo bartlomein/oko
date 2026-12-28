@@ -57,12 +57,9 @@ impl ContextPacket {
         }
         let mut lines = BTreeMap::new();
         let mut examined = 0usize;
-        for chunk in corpus {
+        for chunk in crate::search::file_chunks(corpus, &old.path) {
             if started.elapsed() > super::step_budget(50) {
                 return None;
-            }
-            if chunk.path != old.path {
-                continue;
             }
             examined = examined.checked_add(chunk.text.len())?;
             if examined > PARSED_FILE_BYTES {
@@ -192,16 +189,16 @@ mod tests {
         for variant in 0..3 {
             let mut chunks = corpus.clone();
             if variant == 0 {
-                chunks[0].text = SOURCE.lines().take(7).collect::<Vec<_>>().join("\n");
+                chunks[0].text = SOURCE.lines().take(7).collect::<Vec<_>>().join("\n").into();
                 chunks[0].end_line = 7;
             }
             if variant == 1 {
                 let mut conflict = corpus[0].clone();
-                conflict.text = conflict.text.replace("secret", "public");
+                conflict.text = conflict.text.replace("secret", "public").into();
                 chunks.push(conflict);
             }
             if variant == 2 {
-                chunks[0].text = chunks[0].text.replace("index < 0", "index < 2");
+                chunks[0].text = chunks[0].text.replace("index < 0", "index < 2").into();
             }
             let mut actual = packet.clone();
             assert_eq!(actual.complete_selected_function(0, &chunks, &nav), None);

@@ -5,7 +5,7 @@ fn chunk(path: &str, start_line: usize, text: String) -> Chunk {
         path: path.into(),
         start_line,
         end_line: start_line + text.split('\n').count() - 1,
-        text,
+        text: text.into(),
         lexical_score: 1.0,
     }
 }

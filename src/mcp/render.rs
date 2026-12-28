@@ -37,8 +37,13 @@ pub(super) fn coverage_line(
         }
         if files.left_out_over_budget > 0 {
             reasons.push(format!(
-                "{} past the memory budget",
-                thousands(files.left_out_over_budget)
+                "{} past the {}",
+                thousands(files.left_out_over_budget),
+                if files.left_out_for_disk {
+                    "index size limit"
+                } else {
+                    "memory budget"
+                }
             ));
         }
         line.push_str(&format!(
@@ -57,14 +62,26 @@ pub(super) fn coverage_line(
             names.join(", ")
         ));
     }
-    line.push_str(
-        match (timings.status.as_str(), timings.validation.as_str()) {
-            (_, "incremental") => ", watched",
-            ("memory" | "disk", _) => ", rescanned",
-            _ => ", built now",
-        },
-    );
-    if files.left_out_over_budget > 0 {
+    if let Some(changed) = timings.rebuilding_files {
+        // The agent should know these excerpts may be out of date.
+        line.push_str(&format!(
+            ", from before a change to {} files that is being indexed now: this answer may show old code",
+            thousands(changed)
+        ));
+    } else {
+        line.push_str(
+            match (timings.status.as_str(), timings.validation.as_str()) {
+                (_, "incremental") => ", watched",
+                ("memory" | "disk", _) => ", rescanned",
+                _ => ", built now",
+            },
+        );
+    }
+    if files.left_out_over_budget > 0 && files.left_out_for_disk {
+        line.push_str(
+            " · this folder is larger than Oko's saved index may grow (4 GiB): code nearest the top was kept, the rest is not searched here (use grep for it, or search a subfolder)",
+        );
+    } else if files.left_out_over_budget > 0 {
         // The agent can act on this: grep still sees every file.
         line.push_str(&format!(
             " · this folder is larger than Oko's memory budget{}: code nearest the top was kept, the rest is not searched here (use grep for it, search a subfolder, or raise OKO_MEMORY_BUDGET_MB)",
@@ -294,6 +311,17 @@ pub(super) fn retain_shown_fitted(
     });
 }
 
+/// Some source text of an answer could not be read back from the saved
+/// index. The index has dropped it; a second try reads the files.
+#[derive(Debug)]
+pub(super) struct UnreadableText;
+impl std::fmt::Display for UnreadableText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Oko's saved index could not be read. Search again.")
+    }
+}
+impl std::error::Error for UnreadableText {}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn packet_result(
     mut metadata: Value,
@@ -318,6 +346,8 @@ pub(super) fn packet_result(
     // Only the Lupa initial hook supplies this pool. Consume it once after the
     // first native-size fit, when omitted supports can be identified accurately.
     mut helpers: Option<PrefetchHelpers<'_>>,
+    // `oko::search::text_failures()` when the search began.
+    unread_before: u64,
 ) -> Result<CallToolResult> {
     let _span = diagnostics::span("context.fit", || {
         json!({"limitBytes": limit,
@@ -375,6 +405,11 @@ pub(super) fn packet_result(
             metadata["timings"]["totalMs"] = json!(started.elapsed().as_millis() as u64);
             metadata["responseBytes"] = json!(size);
             metadata["responseLimitBytes"] = json!(limit);
+            // Nothing is recorded as sent for an answer built on text that
+            // could not be read back: the caller answers again.
+            if oko::search::text_failures() != unread_before {
+                return Err(UnreadableText.into());
+            }
             let sent = Sent {
                 fitted,
                 pending,

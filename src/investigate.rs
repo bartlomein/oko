@@ -130,9 +130,8 @@ fn related_actions(corpus: &[Chunk], findings: &[Finding], seen: &HashSet<String
     let mut names = HashSet::new();
     for finding in findings.iter().take(3) {
         let c = &finding.chunk;
-        let adjacent: Vec<_> = corpus
-            .iter()
-            .filter(|n| n.path == c.path && !seen.contains(&location(n)))
+        let adjacent: Vec<_> = search::file_chunks(corpus, &c.path)
+            .filter(|n| !seen.contains(&location(n)))
             .min_by_key(|n| n.start_line.abs_diff(c.start_line))
             .cloned()
             .into_iter()
@@ -149,7 +148,16 @@ fn related_actions(corpus: &[Chunk], findings: &[Finding], seen: &HashSet<String
     }
     // BTreeMap makes definition ordering deterministic across processes.
     let mut definitions = BTreeMap::new();
-    for chunk in corpus.iter().filter(|c| !seen.contains(&location(c))) {
+    // A declared name is a whole word, so only files that hold one of the
+    // names as a word can declare it. A snapshot knows those files; any
+    // other corpus is read in full.
+    let holders = search::chunks_with_any_token(corpus, names.iter().map(String::as_str))
+        .unwrap_or_else(|| vec![corpus]);
+    for chunk in holders
+        .into_iter()
+        .flatten()
+        .filter(|c| !seen.contains(&location(c)))
+    {
         for capture in declaration.captures_iter(&chunk.text) {
             let name = capture[1].to_string();
             if names.contains(&name) {
@@ -302,7 +310,7 @@ fn investigate_prepared_with(
                 .enumerate()
                 .map(|(i, c)| RankItem {
                     id: i.to_string(),
-                    text: c.text.clone(),
+                    text: c.text.to_string(),
                     source: Some(location(c)),
                 })
                 .collect();
@@ -502,7 +510,7 @@ mod tests {
         for chunk in corpus() {
             let path = root.path().join(chunk.path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, chunk.text).unwrap();
+            std::fs::write(path, chunk.text.as_str()).unwrap();
         }
         let corpus = search::workspace_chunks(root.path()).unwrap();
         let mut cache =
