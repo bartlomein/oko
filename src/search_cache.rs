@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 // Bump whenever chunking, tokenization, symbol extraction, or ranking features change.
@@ -127,14 +127,17 @@ impl Coverage {
 
 /// One captured view is used for ranking and all subsequent source evidence.
 pub struct WorkspaceSnapshot {
+    /// Lets readers find one file's chunks in `chunks` without walking them
+    /// all. The first field, so that it is dropped first: the ranges are
+    /// found by the array's address and must be forgotten before the array
+    /// is freed and another may take its place.
+    ranges: Option<search::RegisteredRanges>,
     chunks: Arc<[Chunk]>,
     prepared: PreparedCorpus,
     navigation: Arc<NavigationIndex>,
     coverage: Coverage,
     /// Built by the first search that needs it, then shared by every later one.
     links: Arc<OnceLock<crate::connected::Links>>,
-    /// Lets readers find one file's chunks in `chunks` without walking them all.
-    ranges: Option<search::RegisteredRanges>,
 }
 impl WorkspaceSnapshot {
     pub fn chunks(&self) -> &[Chunk] {
@@ -328,7 +331,24 @@ pub struct WorkspaceCache {
     long_rebuild_files: usize,
     /// The indexing of a large change, running apart from searches.
     rebuilding: Option<Rebuild>,
+    /// `OTHER_WRITER_QUIET` and `OTHER_WRITER_PATIENCE`, or what a test sets.
+    other_writer_quiet: Duration,
+    other_writer_patience: Duration,
+    /// `FOLD_SIDE_FILE_BYTES`, or what a test sets.
+    fold_side_file_bytes: u64,
 }
+
+/// The saved index counts as left alone by other processes once it has not
+/// changed for this long: longer than a build takes over one batch of files.
+const OTHER_WRITER_QUIET: Duration = Duration::from_secs(3);
+/// How long a load waits for another process to finish writing the saved
+/// index before it works in memory instead.
+const OTHER_WRITER_PATIENCE: Duration = Duration::from_secs(15 * 60);
+
+/// A first build writes into the saved index's side file, and folds that
+/// into the main file whenever it has grown to this size: the build then
+/// takes this much room beyond the index, not several times the index.
+const FOLD_SIDE_FILE_BYTES: u64 = 1 << 30;
 
 /// A large change being indexed on its own thread, by a cache of its own
 /// that writes the saved index as another process would.
@@ -388,6 +408,9 @@ impl WorkspaceCache {
             answer_while_rebuilding: false,
             long_rebuild_files: LONG_REBUILD_FILES,
             rebuilding: None,
+            other_writer_quiet: OTHER_WRITER_QUIET,
+            other_writer_patience: OTHER_WRITER_PATIENCE,
+            fold_side_file_bytes: FOLD_SIDE_FILE_BYTES,
         }
     }
 
@@ -409,6 +432,9 @@ impl WorkspaceCache {
             answer_while_rebuilding: false,
             long_rebuild_files: LONG_REBUILD_FILES,
             rebuilding: None,
+            other_writer_quiet: OTHER_WRITER_QUIET,
+            other_writer_patience: OTHER_WRITER_PATIENCE,
+            fold_side_file_bytes: FOLD_SIDE_FILE_BYTES,
         }
     }
 
@@ -428,6 +454,9 @@ impl WorkspaceCache {
             answer_while_rebuilding: false,
             long_rebuild_files: LONG_REBUILD_FILES,
             rebuilding: None,
+            other_writer_quiet: OTHER_WRITER_QUIET,
+            other_writer_patience: OTHER_WRITER_PATIENCE,
+            fold_side_file_bytes: FOLD_SIDE_FILE_BYTES,
         }
     }
 
@@ -455,14 +484,60 @@ impl WorkspaceCache {
 
     pub fn load(&mut self, root: &Path) -> Result<CachedWorkspace> {
         // Another process may change the saved index between this one
-        // reading it and writing to it: read it again, a few times at most.
-        for _ in 0..3 {
+        // reading it and writing to it: read it again. One change is over
+        // at once. A process that is building the index writes it a batch
+        // at a time, for seconds or minutes: that one is waited for, and
+        // what it built is then read instead of being built here as well.
+        let started = Instant::now();
+        let mut moved = 0;
+        loop {
             match self.load_once(root) {
-                Err(error) if error.is::<store::Moved>() => self.previous = None,
+                Err(error) if error.is::<store::Moved>() => {
+                    // What this load read of the files went into no
+                    // snapshot: the next one reads them again.
+                    self.previous = None;
+                    if let Some(watcher) = self.watching.as_mut() {
+                        watcher.forget_contents();
+                    }
+                    moved += 1;
+                    if moved > 1 && !self.other_writer_is_done(root, started) {
+                        return self.without_saved_index(
+                            root,
+                            "Cache save: another process kept writing the saved index".into(),
+                        );
+                    }
+                }
                 loaded => return loaded,
             }
         }
-        self.load_once(root)
+    }
+
+    /// Wait until the saved index has been left alone for a while. `false`
+    /// when it is still being written once this load has taken too long.
+    fn other_writer_is_done(&self, root: &Path, started: Instant) -> bool {
+        let moment = || {
+            let root = root.canonicalize().ok()?;
+            let path = self.cache_path(&root)?;
+            let store = store::Store::open(&path, FORMAT_VERSION, &root).ok()??;
+            store.moment().ok()
+        };
+        let mut last = moment();
+        let mut since = Instant::now();
+        loop {
+            if last.is_none() || since.elapsed() >= self.other_writer_quiet {
+                // No index to wait for, or nobody is writing it.
+                return true;
+            }
+            if started.elapsed() >= self.other_writer_patience {
+                return false;
+            }
+            thread::sleep((self.other_writer_quiet / 8).min(Duration::from_millis(250)));
+            let now = moment();
+            if now != last {
+                last = now;
+                since = Instant::now();
+            }
+        }
     }
 
     fn load_once(&mut self, root: &Path) -> Result<CachedWorkspace> {
@@ -471,6 +546,7 @@ impl WorkspaceCache {
             .canonicalize()
             .context("Cannot resolve workspace root")?;
         let mut timings = CacheTimings::default();
+        let mut rebuild_ended = false;
         // A large change is being indexed apart: answer from before it.
         if let Some(rebuild) = &mut self.rebuilding
             && rebuild.root == root
@@ -497,6 +573,7 @@ impl WorkspaceCache {
             // the watcher took in of the change went into no snapshot here.
             rebuild.wait();
             self.rebuilding = None;
+            rebuild_ended = true;
             if let Some(watcher) = self.watching.as_mut() {
                 watcher.forget_contents();
             }
@@ -529,14 +606,18 @@ impl WorkspaceCache {
             && let Some(opened) = &self.saved
             && (opened.texts.failed() || opened.index.failed())
         {
-            let now = opened.index.with(|store| store.moment()).ok();
+            let now = opened.index.with(|store| store.moment());
+            // Held by another process when it was read, or now: no damage.
+            let busy = opened.index.was_busy() || now.as_ref().is_err_and(store::is_busy);
+            let now = now.ok();
             let ours = self.previous.as_ref().and_then(|p| p.record.moment);
-            if now.is_none() || now == ours {
+            if !busy && (now.is_none() || now == ours) {
                 // Damage, not a newer generation: the saved index goes.
                 opened.index.remove();
                 return self.load_from_files(&root);
             }
-            // Another process moved the index on; read it again below.
+            // Another process moved the index on, or held it; read it again
+            // below.
             self.previous = None;
             self.saved = None;
         }
@@ -659,8 +740,12 @@ impl WorkspaceCache {
         // A change to thousands of files takes seconds to index. A server
         // answers this search, and those until it is done, from the index
         // it has, and has the change indexed on a thread of its own.
+        // Not when one such indexing has just ended and the change is still
+        // to be indexed: it failed, or could not write the saved index, and
+        // would again. This search indexes the change itself.
         if self.answer_while_rebuilding
             && self.rebuilding.is_none()
+            && !rebuild_ended
             && !self.distrust_saved
             && cache_path.is_some()
             && let Some(previous) = &self.previous
@@ -858,13 +943,15 @@ impl WorkspaceCache {
         // compares the saved digests and stamps with the present ones.
         // Rankings then read its word lists, and chunks their text.
         let mut writing = match (&cache_path, &opened) {
-            (Some(path), Some(_)) => match Writing::begin(path, &root, expected) {
-                Ok(writing) => Some(writing),
-                Err(error) => {
-                    drop(jobs);
-                    return self.without_saved_index(&root, format!("Cache save: {error}"));
+            (Some(path), Some(_)) => {
+                match Writing::begin(path, &root, expected, self.fold_side_file_bytes) {
+                    Ok(writing) => Some(writing),
+                    Err(error) => {
+                        drop(jobs);
+                        return self.without_saved_index(&root, format!("Cache save: {error}"));
+                    }
                 }
-            },
+            }
             _ => None,
         };
         // Rows of files that are gone are dropped with the first batch.
@@ -937,6 +1024,7 @@ impl WorkspaceCache {
                     }
                 };
                 removed.clear();
+                writing.fold_if_large();
                 let mut kept = written.kept;
                 for file in batch {
                     if let Some((id, meta)) = kept.remove(&file.path) {
@@ -1257,39 +1345,55 @@ struct SavedIndex {
     root: PathBuf,
     store: Mutex<Option<store::Store>>,
     failed: AtomicBool,
+    /// A read failed because another process held the saved index: nothing
+    /// is wrong with the index itself.
+    busy: AtomicBool,
     /// The state of the saved index that the latest snapshot here was made
     /// at: what this process reads it as.
     read_at: Mutex<Option<store::Moment>>,
 }
 impl SavedIndex {
     fn with<T>(&self, read: impl FnOnce(&mut store::Store) -> Result<T>) -> Result<T> {
-        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        if store.is_none() {
-            *store = store::Store::open(&self.path, FORMAT_VERSION, &self.root)?;
+        let result = (|| {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.is_none() {
+                *store = store::Store::open(&self.path, FORMAT_VERSION, &self.root)?;
+            }
+            read(store.as_mut().context("The saved index is gone")?)
+        })();
+        if result.as_ref().is_err_and(store::is_busy) {
+            self.busy.store(true, Ordering::Relaxed);
         }
-        read(store.as_mut().context("The saved index is gone")?)
+        result
     }
     fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+    /// A read of it failed only because another process held it.
+    fn was_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
     }
     /// Delete the saved index: it holds something that cannot be read back,
     /// so any process that starts later builds it again from the files. It
     /// stays if it has changed since it was read here, by another process
     /// or by a rebuild of this one: then what could not be read was an
     /// earlier state's, which is let go after a while, and nothing is wrong
-    /// with the saved index as it is now.
+    /// with the saved index as it is now. It stays, too, when the read
+    /// failed because another process held it: that is no damage, and the
+    /// other process may be in the middle of building it.
     fn remove(&self) {
+        if self.was_busy() {
+            return;
+        }
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let read_at = *self.read_at.lock().unwrap_or_else(PoisonError::into_inner);
         let now = store::Store::open(&self.path, FORMAT_VERSION, &self.root)
-            .ok()
-            .flatten()
-            .and_then(|store| store.moment().ok());
+            .and_then(|opened| opened.map(|store| store.moment()).transpose());
         *store = None;
-        if let (Some(now), Some(read_at)) = (now, read_at)
-            && now != read_at
-        {
-            return;
+        match (now, read_at) {
+            (Err(error), _) if store::is_busy(&error) => return,
+            (Ok(Some(now)), Some(read_at)) if now != read_at => return,
+            _ => {}
         }
         store::remove(&self.path);
     }
@@ -1313,6 +1417,7 @@ impl Opened {
             root: root.to_owned(),
             store: Mutex::new(None),
             failed: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
             read_at: Mutex::new(None),
         });
         let (reading, removing) = (Arc::clone(&index), Arc::clone(&index));
@@ -1805,9 +1910,16 @@ struct Writing {
     expected: Option<store::Moment>,
     /// The index was empty when the writing began.
     first: bool,
+    /// The size of the side file at which a first build folds it in.
+    fold_bytes: u64,
 }
 impl Writing {
-    fn begin(path: &Path, root: &Path, expected: Option<store::Moment>) -> Result<Self> {
+    fn begin(
+        path: &Path,
+        root: &Path,
+        expected: Option<store::Moment>,
+        fold_bytes: u64,
+    ) -> Result<Self> {
         let store = store::Store::create(path, FORMAT_VERSION, root)?;
         Ok(Self {
             path: path.to_owned(),
@@ -1815,7 +1927,25 @@ impl Writing {
             store,
             expected,
             first: false,
+            fold_bytes,
         })
+    }
+
+    /// The saved index's side file.
+    fn side_file(&self) -> PathBuf {
+        let mut side = self.path.as_os_str().to_owned();
+        side.push("-wal");
+        side.into()
+    }
+
+    /// After a batch of a first build: fold the side file into the main
+    /// file once it is large. Any other writing is folded in as it goes.
+    fn fold_if_large(&self) {
+        if self.first
+            && fs::metadata(self.side_file()).is_ok_and(|side| side.len() >= self.fold_bytes)
+        {
+            self.store.fold();
+        }
     }
 
     /// The rows of files that are saved and not among `present`.
@@ -2286,6 +2416,141 @@ mod tests {
         // And it is the snapshot in memory again.
         let again = cache.load(root.path()).unwrap();
         assert!(Arc::ptr_eq(&again.snapshot, &fresh.snapshot));
+    }
+
+    #[test]
+    fn two_caches_that_build_the_same_new_index_both_answer() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..48 {
+            fs::write(
+                root.path().join(format!("file{index:02}.rs")),
+                format!("fn store_record_{index}() {{ persist(); }}\n"),
+            )
+            .unwrap();
+        }
+        // Files that are not new: a cache that watches the folder remembers
+        // them by their stamps once it has read them.
+        thread::sleep(Duration::from_millis(2100));
+        for _ in 0..4 {
+            let disk = tempfile::tempdir().unwrap();
+            // As two servers started on a folder that has no saved index:
+            // each writes it a batch at a time, and finds the other at it.
+            let load = || {
+                let mut cache = WorkspaceCache::with_directory(disk.path().to_path_buf());
+                cache.build_batch_files = 3;
+                cache.other_writer_quiet = Duration::from_millis(150);
+                cache
+                    .load(root.path())
+                    .map(|loaded| loaded.snapshot.chunks().len())
+            };
+            let loads: Vec<Result<usize>> = thread::scope(|scope| {
+                let handles = [scope.spawn(load), scope.spawn(load)];
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect()
+            });
+            for loaded in loads {
+                assert_eq!(loaded.unwrap(), 48);
+            }
+            // Between them they left the whole index saved.
+            let after = WorkspaceCache::with_directory(disk.path().to_path_buf())
+                .without_watching()
+                .load(root.path())
+                .unwrap();
+            assert_eq!(
+                (after.timings.status.as_str(), after.timings.rebuilt_files),
+                ("disk", 0)
+            );
+            assert_eq!(after.snapshot.chunks().len(), 48);
+        }
+    }
+
+    #[test]
+    fn a_saved_index_held_by_another_process_is_not_deleted() {
+        let (root, disk, cache) = fixture();
+        let root_path = root.path().canonicalize().unwrap();
+        let path = cache.cache_path(&root_path).unwrap();
+        drop(cache);
+        let mut cache = WorkspaceCache::with_directory(disk.path().to_path_buf());
+        let loaded = cache.load(root.path()).unwrap();
+        assert_eq!(loaded.timings.status, "disk");
+        let saved = cache.saved.as_ref().unwrap().clone();
+        // A read that found the index held by another process: the reader
+        // is let down, the index is not at fault and stays.
+        saved.index.busy.store(true, Ordering::Relaxed);
+        saved.index.failed.store(true, Ordering::Relaxed);
+        saved.index.remove();
+        assert!(path.exists());
+        // The next load reads it again, and builds nothing.
+        let again = cache.load(root.path()).unwrap();
+        assert_eq!(
+            (again.timings.status.as_str(), again.timings.rebuilt_files),
+            ("disk", 0)
+        );
+        assert!(path.exists());
+        let fresh = cache.saved.as_ref().unwrap();
+        assert!(!fresh.index.failed() && !fresh.index.was_busy());
+        assert_eq!(
+            again.snapshot.chunks()[0].text,
+            "fn store_record() { persist(); }"
+        );
+        // Without that, the same failure is damage: the index goes.
+        fresh.index.failed.store(true, Ordering::Relaxed);
+        fresh.index.remove();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_rebuild_that_left_the_change_unindexed_is_not_started_again() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        for index in 0..6 {
+            fs::write(
+                root.path().join(format!("file{index}.rs")),
+                format!("fn before_{index}() {{ store_record(); }}\n"),
+            )
+            .unwrap();
+        }
+        let mut cache = WorkspaceCache::with_directory(disk.path().to_path_buf())
+            .answering_while_rebuilding()
+            .without_watching();
+        cache.long_rebuild_files = 3;
+        cache.load(root.path()).unwrap();
+        for index in 1..5 {
+            fs::write(
+                root.path().join(format!("file{index}.rs")),
+                format!("fn after_{index}() {{ store_record(); }}\n"),
+            )
+            .unwrap();
+        }
+        // An indexing of that change which ended without saving anything,
+        // as one that failed does.
+        cache.rebuilding = Some(Rebuild {
+            root: root.path().canonicalize().unwrap(),
+            changed: 4,
+            done: Arc::new(AtomicBool::new(true)),
+            thread: None,
+        });
+        let loaded = cache.load(root.path()).unwrap();
+        assert!(cache.rebuilding.is_none());
+        assert_eq!(loaded.timings.rebuilding_files, None);
+        assert_ne!(loaded.timings.status, "stale");
+        assert_eq!(
+            loaded.snapshot.chunks()[1].text,
+            "fn after_1() { store_record(); }"
+        );
+        // A later large change is indexed apart again.
+        for index in 1..5 {
+            fs::write(
+                root.path().join(format!("file{index}.rs")),
+                format!("fn later_{index}() {{ store_record(); }}\n"),
+            )
+            .unwrap();
+        }
+        let stale = cache.load(root.path()).unwrap();
+        assert_eq!(stale.timings.status, "stale");
+        cache.rebuilding.as_mut().unwrap().wait();
     }
 
     #[test]

@@ -136,7 +136,8 @@ memory. It needs the most memory while it first builds the index, which it does
 a batch of files at a time. That may take up to a quarter of the computer's
 memory, and never less than 1 GiB; the folders of one server share that amount.
 A normal project is far below it, and nothing changes. The saved index of one
-folder may grow to 4 GiB, which is about 200,000 source files.
+folder may grow to 4 GiB, which is about 200,000 source files. While it is first
+built it takes up to about 1 GiB more on disk.
 
 A folder that does not fit in either is searched in part. Kept first: code in a language
 Oko parses, then other text, then data files, then installed libraries

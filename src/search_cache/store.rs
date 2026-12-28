@@ -483,6 +483,15 @@ impl Store {
         Ok(data)
     }
 
+    /// Fold what has been written so far into the main file and empty the
+    /// side file, during a first build, which otherwise leaves all of it
+    /// there until the end. Left for later if another process is reading.
+    pub fn fold(&self) {
+        let _ = self
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
     /// Fold what a first build wrote into the main file, and close. Reads
     /// and writes by others go on meanwhile; if this is cut short, whoever
     /// closes the index last does it instead.
@@ -998,6 +1007,48 @@ mod tests {
             reopened.words(&[again[1], 9999, numbers[0]]).unwrap(),
             ["gamma", "", "alpha"]
         );
+    }
+
+    #[test]
+    fn a_first_build_is_folded_into_the_main_file_on_request() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.db");
+        let root = Path::new("/work/project");
+        let mut store = Store::create(&path, 1, root).unwrap();
+        let side = folder.path().join("index.db-wal");
+        let size = |path: &Path| std::fs::metadata(path).map_or(0, |file| file.len());
+        // Batch after batch of a first build stays in the side file.
+        let mut files = Vec::new();
+        let mut last = 0;
+        for batch in 0..4 {
+            let added: Vec<StoredFile> = (0..8)
+                .map(|index| {
+                    file(
+                        &format!("src/{batch}/{index}.rs"),
+                        &format!("d{batch}{index}"),
+                        &[1, batch + 2],
+                    )
+                })
+                .collect();
+            assert_eq!(put(&mut store, &[], &added).first, batch == 0);
+            files.extend(added);
+            assert!(size(&side) > last);
+            last = size(&side);
+        }
+        let main = size(&path);
+        // Folded in, the side file is empty and the main file holds it all.
+        store.fold();
+        assert_eq!(size(&side), 0);
+        assert!(size(&path) > main);
+        assert_eq!(loaded(&mut store), expected(&files));
+        // The build goes on from there.
+        put(&mut store, &[], &[file("src/later.rs", "later", &[1])]);
+        assert!(size(&side) > 0);
+        files.push(file("src/later.rs", "later", &[1]));
+        assert_eq!(loaded(&mut store), expected(&files));
+        let reopened = Store::open(&path, 1, root).unwrap().unwrap();
+        drop(store);
+        assert_eq!(reopened.saved_files().unwrap().len(), files.len());
     }
 
     #[test]
