@@ -125,7 +125,7 @@ const MAX_MULTI_RESULTS: usize = 12;
 
 /// Unknown fields are ignored: an agent that adds `max_results` or `limit`
 /// still gets its answer instead of an error and a wasted turn.
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 struct SearchInput {
     /// Behavior or code to locate, in the user's terms.
     /// For edits, describe the existing code; keep stated exclusions.
@@ -318,7 +318,9 @@ impl OkoServer {
     /// Whether the coverage line should be shown: the session's first, a
     /// changed index, one naming a skipped file, or after the memory window.
     fn coverage_is_new(&self, line: &str, pending: &mut Vec<String>) -> bool {
-        if line.contains(" · skipped:") {
+        // Named skipped files and answers from before a change are said
+        // every time.
+        if line.contains(" · skipped:") || line.contains(" that is being indexed now") {
             return true;
         }
         let stable = line
@@ -473,7 +475,16 @@ impl OkoServer {
             json!({"input": input,
             "root": self.root, "localOnly": self.offline})
         });
-        let result = self.search_inner(input, cancelled);
+        // An answer is built from text read back from the saved index. If
+        // some of it could not be read, the next load reads every file
+        // instead: answer once more, from that.
+        let mut result = self.search_inner(input.clone(), &cancelled);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<UnreadableText>())
+        {
+            result = self.search_inner(input, &cancelled);
+        }
         diagnostics::event("search.outcome", || match &result {
             Ok(result) => diagnostic_result(result),
             Err(error) => json!({"success": false,
@@ -493,6 +504,7 @@ impl OkoServer {
         if let Some(message) = crate::bundle::missing_project() {
             bail!(message);
         }
+        let unread_before = search::text_failures();
         let flight = Flight::begin(&self.in_flight, &self.started);
         let started = Instant::now();
         let (input, early_notes) = normalize(input);
@@ -555,9 +567,12 @@ impl OkoServer {
             json!({"directory": directory,
             "cache": workspace.timings, "cacheWaitMs": cache_wait_ms,
             "coverage": snapshot.coverage(), "chunkCount": corpus.len(),
-            "chunks": corpus.iter().map(|c| json!({"path": c.path,
-                "startLine": c.start_line, "endLine": c.end_line,
-                "textSha256": diagnostics::digest(c.text.as_bytes())})).collect::<Vec<_>>() })
+            "chunks": corpus.chunk_by(|a, b| a.path == b.path).flat_map(|run| {
+                // Read in passing: a log entry keeps no file's text in memory.
+                search::passing_texts(run).iter().map(|(c, text)| json!({"path": c.path,
+                    "startLine": c.start_line, "endLine": c.end_line,
+                    "textSha256": diagnostics::digest(text.as_bytes())})).collect::<Vec<_>>()
+            }).collect::<Vec<_>>() })
         });
         if cancelled() {
             bail!("Search cancelled.");
@@ -680,6 +695,7 @@ impl OkoServer {
             false,
             Refill::Off,
             None,
+            unread_before,
         )
     }
 
@@ -695,7 +711,16 @@ impl OkoServer {
         let value = input.prefetch.take().unwrap_or_default();
         let (client, session) = oko::prefetch::client_session(&value);
         let prompt = input.question.take().unwrap_or_default();
-        let context = match self.prefetch_answer(client, session, &prompt, started, cancelled) {
+        // As in `search`: text that could not be read back from the saved
+        // index means answering once more, from the files.
+        let mut answer = self.prefetch_answer(client, session, &prompt, started, cancelled, false);
+        if answer
+            .as_ref()
+            .is_err_and(|error| error.is::<UnreadableText>())
+        {
+            answer = self.prefetch_answer(client, session, &prompt, started, cancelled, true);
+        }
+        let context = match answer {
             Ok(Prefetched::Context(context)) => Some(context),
             Ok(Prefetched::Nothing(reason)) => {
                 record_prefetch_skip(&prompt, reason, None, None, started);
@@ -728,8 +753,12 @@ impl OkoServer {
         prompt: &str,
         started: Instant,
         cancelled: &dyn Fn() -> bool,
+        // Answering again after saved text could not be read: the first try
+        // already noted this prompt.
+        again: bool,
     ) -> Result<Prefetched> {
-        if self.prefetch_is_repeat(session, prompt) {
+        let unread_before = search::text_failures();
+        if !again && self.prefetch_is_repeat(session, prompt) {
             return Ok(Prefetched::Nothing("repeat"));
         }
         let read = match read_prefetch_prompt(
@@ -847,6 +876,7 @@ impl OkoServer {
             // Keyword order holds no pick to put back.
             refill,
             helpers,
+            unread_before,
         )?;
         let context = prefetch_wrap(client, read_hint, compact_lookup, &result)?;
         Ok(Prefetched::Context(context))
@@ -1162,11 +1192,9 @@ impl OkoServer {
                     if candidate.connected || !candidate.path.ends_with(".rs") {
                         return None;
                     }
-                    corpus
-                        .iter()
+                    search::file_chunks(corpus, &candidate.path)
                         .find(|chunk| {
-                            chunk.path == candidate.path
-                                && chunk.start_line == candidate.start_line
+                            chunk.start_line == candidate.start_line
                                 && chunk.end_line == candidate.end_line
                         })
                         .map(|chunk| (chunk.clone(), score))
@@ -2765,7 +2793,9 @@ impl OkoServer {
             projects: Arc::default(),
             offline,
             gate: Arc::new(Semaphore::new(MAX_CONCURRENT_SEARCHES)),
-            cache: Arc::new(Mutex::new(WorkspaceCache::new())),
+            cache: Arc::new(Mutex::new(
+                WorkspaceCache::new().answering_while_rebuilding(),
+            )),
             memory: Arc::new(Mutex::new(Memory::default())),
             in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

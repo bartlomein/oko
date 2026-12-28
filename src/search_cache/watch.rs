@@ -12,7 +12,25 @@ use std::{
 };
 
 const MAX_DIRTY_PATHS: usize = 4096;
-const FULL_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
+/// How often every file is read again, when a search comes in: a check on
+/// what events and stamps may both have missed.
+const FULL_VERIFY_INTERVAL: Duration = Duration::from_secs(120);
+/// From this many files on, a folder is not read again in full on that
+/// schedule or when events were lost: every file is compared with its
+/// remembered stamp instead, which reads nothing.
+const BIG_FOLDER_FILES: usize = 20_000;
+
+/// The most threads that compare files with their stamps at once. A stamp
+/// is one metadata read, so more threads help where preparing files, which
+/// is capped lower, would only contend.
+const STAMP_WORKERS: usize = 8;
+fn stamp_workers(files: usize) -> usize {
+    if files < 64 {
+        1
+    } else {
+        thread::available_parallelism().map_or(1, |count| count.get().min(STAMP_WORKERS))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RootIdentity {
@@ -68,7 +86,7 @@ impl Reconciliation<'_> {
         }
         thread::scope(|scope| {
             let handles: Vec<_> = paths
-                .chunks(paths.len().div_ceil(workers.min(4)))
+                .chunks(paths.len().div_ceil(workers.min(STAMP_WORKERS)))
                 .map(|paths| {
                     match thread::Builder::new().spawn_scoped(scope, move || batch(paths)) {
                         Ok(handle) => Ok(handle),
@@ -264,6 +282,7 @@ pub(super) struct CapturedSources {
     /// memory budget (with that budget in bytes).
     pub not_source: usize,
     pub over_budget: usize,
+    pub over_disk: bool,
     pub budget: Option<u64>,
     pub read_files: usize,
     pub reused_contents: usize,
@@ -285,6 +304,8 @@ pub(super) struct WorkspaceWatch {
     last_full: Option<Instant>,
     identity: Option<RootIdentity>,
     local: bool,
+    /// `BIG_FOLDER_FILES`, or what a test sets.
+    big_folder_files: usize,
 }
 
 impl WorkspaceWatch {
@@ -331,13 +352,51 @@ impl WorkspaceWatch {
             sources: HashMap::new(),
             skipped: HashMap::new(),
             last_full: None,
+            big_folder_files: BIG_FOLDER_FILES,
             identity,
             local,
         }
     }
 
+    /// Compares files with what is remembered, without watching the folder:
+    /// for a process that captures once.
+    pub fn without_events(root: &Path) -> Self {
+        let identity = root_identity(root);
+        Self {
+            root: root.to_owned(),
+            _watcher: None,
+            starting: None,
+            events: Arc::new(Mutex::new(Events::default())),
+            sources: HashMap::new(),
+            skipped: HashMap::new(),
+            last_full: None,
+            big_folder_files: BIG_FOLDER_FILES,
+            identity,
+            local: identity.is_some() && local_filesystem(root),
+        }
+    }
+
+    /// Start from files an earlier process captured: each with its content
+    /// digest and its stamp then, without text. The first capture reads only
+    /// files whose stamp differs. Ignored once this watcher has captured.
+    pub fn seed(&mut self, saved: impl IntoIterator<Item = WorkspaceFile>) {
+        if self.sources.is_empty() && self.last_full.is_none() {
+            self.sources = saved
+                .into_iter()
+                .map(|source| (source.path.clone(), source))
+                .collect();
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Read every file again on the next capture: the snapshot that held the
+    /// text of the files remembered here is gone.
+    pub fn forget_contents(&mut self) {
+        self.sources.clear();
+        self.last_full = None;
     }
 
     pub fn capture(&mut self) -> Result<CapturedSources> {
@@ -413,7 +472,17 @@ impl WorkspaceWatch {
         } else {
             "metadata-and-events"
         };
-        let full = validation_reason != "metadata-and-events";
+        // A fresh process, or a watcher still registering, has no events to
+        // go by. Files are then compared with their remembered stamps alone,
+        // and only those that differ are read. With nothing remembered that
+        // reads every file.
+        // A big folder is checked the same way where a small one is read
+        // again in full: reading all of it would take seconds on every such
+        // search.
+        let big = self.sources.len() >= self.big_folder_files;
+        let by_stamps = matches!(validation_reason, "startup" | "watcher-starting")
+            || (big && matches!(validation_reason, "periodic" | "events-rescan"));
+        let full = !by_stamps && validation_reason != "metadata-and-events";
         // This runs even with no events: additions, deletions, ignore rules and
         // branch changes must be visible before asynchronous delivery catches up.
         let selection = search::workspace_selection(&self.root)?;
@@ -434,9 +503,9 @@ impl WorkspaceWatch {
                 inside: &inside,
                 now: SystemTime::now(),
             }
-            .decisions(&paths, super::preparation_workers(paths.len()))?
+            .decisions(&paths, stamp_workers(paths.len()))?
         };
-        let mut reused = HashMap::new();
+        let mut reused = HashMap::with_capacity(paths.len());
         let mut read = Vec::new();
         let mut still_skipped = HashMap::new();
         let now = SystemTime::now();
@@ -486,15 +555,25 @@ impl WorkspaceWatch {
         }
         self.skipped = still_skipped;
         captured.extend(reused);
-        // Paths from discovery dictate order, eligibility and deletions. Text
-        // clones share Arc<str>, so retaining captures does not copy contents.
+        // Paths from discovery dictate order, eligibility and deletions.
         let sources: Vec<_> = paths
             .iter()
             .filter_map(|path| captured.get(path).cloned())
             .collect();
         let skipped = skipped_files(&self.root, &paths, |path| captured.contains_key(path));
-        self.sources = captured;
-        if full {
+        // The snapshot built from this capture holds the text. Keeping it here
+        // as well would hold every file twice for as long as the watcher lives.
+        let no_text: Arc<str> = Arc::from("");
+        self.sources = captured
+            .into_iter()
+            .map(|(path, mut source)| {
+                source.text = Arc::clone(&no_text);
+                source.retained = true;
+                (path, source)
+            })
+            .collect();
+        // Either way the next full content check is one interval from now.
+        if full || by_stamps {
             self.last_full = Some(Instant::now());
         }
         Ok(CapturedSources {
@@ -502,10 +581,17 @@ impl WorkspaceWatch {
             skipped,
             not_source: selection.not_source,
             over_budget: selection.over_budget,
+            over_disk: selection.over_disk,
             budget: selection.budget,
             read_files: read.len(),
             reused_contents,
-            validation: if full { "full" } else { "incremental" },
+            validation: if full {
+                "full"
+            } else if by_stamps {
+                "stamps"
+            } else {
+                "incremental"
+            },
             reason: failure,
             validation_reason,
         })
@@ -540,6 +626,7 @@ pub(super) fn capture_full(root: &Path) -> Result<CapturedSources> {
         skipped,
         not_source: selection.not_source,
         over_budget: selection.over_budget,
+        over_disk: selection.over_disk,
         budget: selection.budget,
         read_files: paths.len(),
         reused_contents: 0,
@@ -725,6 +812,50 @@ mod tests {
             assert_eq!(failed.read_files, 1);
             assert!(failed.sources[0].text.contains("fn after"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_big_folder_is_compared_by_stamps_where_a_small_one_is_read_again() {
+        let (root, mut watcher) = fixture();
+        watcher.big_folder_files = 1;
+        std::thread::sleep(Duration::from_millis(2100));
+        let first = watcher.capture().unwrap();
+        if first.validation_reason == "unsupported-filesystem" {
+            return;
+        }
+        // Past the interval: nothing is read, every stamp is compared.
+        watcher.last_full =
+            Instant::now().checked_sub(FULL_VERIFY_INTERVAL + Duration::from_secs(1));
+        let periodic = watcher.capture().unwrap();
+        assert_eq!(periodic.validation_reason, "periodic");
+        assert_eq!(
+            (
+                periodic.validation,
+                periodic.read_files,
+                periodic.reused_contents
+            ),
+            ("stamps", 0, 1)
+        );
+        // Lost events: the same, and a file that changed is still read.
+        std::fs::write(root.path().join("source.rs"), "fn after_the_loss() {}\n").unwrap();
+        watcher
+            .events
+            .lock()
+            .unwrap()
+            .record(Ok(Event::new(EventKind::Other)));
+        let rescan = watcher.capture().unwrap();
+        assert_eq!(rescan.validation_reason, "events-rescan");
+        assert_eq!((rescan.validation, rescan.read_files), ("stamps", 1));
+        assert!(rescan.sources[0].text.contains("fn after_the_loss"));
+        // A watcher that failed is not trusted: that reads everything.
+        watcher
+            .events
+            .lock()
+            .unwrap()
+            .record(Err(notify::Error::generic("backend stopped")));
+        let failed = watcher.capture().unwrap();
+        assert_eq!((failed.validation, failed.read_files), ("full", 1));
     }
 
     #[cfg(unix)]

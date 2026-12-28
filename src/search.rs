@@ -1,5 +1,10 @@
+mod postings;
+mod text;
 use crate::{ranking::RankingIntent, stemmer::stemmer};
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
+pub(crate) use postings::groups;
+pub(crate) use postings::{BLOCK_FILES, FileMeta, Kind, Lists, Postings, StoredIndex, edit_block};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,12 +16,14 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+pub use text::{PassingTexts, Text, passing_texts, text_failures};
+pub(crate) use text::{SavedFile, SavedTexts, note_unreadable, without_kept_text};
 
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// A file over the lexical cap in a parsed language is indexed by its
@@ -135,7 +142,7 @@ pub struct Chunk {
     pub path: String,
     pub start_line: usize,
     pub end_line: usize,
-    pub text: String,
+    pub text: Text,
     pub lexical_score: f64,
 }
 struct Patterns {
@@ -188,19 +195,345 @@ fn patterns() -> &'static Patterns {
 /// A chunk's lines with their file line numbers, or `None` when its text
 /// does not match its line range (a malformed or partial chunk).
 pub fn chunk_lines(chunk: &Chunk) -> Option<impl Iterator<Item = (usize, &str)>> {
+    chunk_lines_of(chunk, &chunk.text)
+}
+/// `chunk_lines` over `text`, which is the chunk's text read elsewhere (see
+/// `passing_texts`).
+pub fn chunk_lines_of<'t>(
+    chunk: &Chunk,
+    text: &'t str,
+) -> Option<impl Iterator<Item = (usize, &'t str)> + use<'t>> {
     if chunk.start_line == 0
         || chunk.end_line < chunk.start_line
-        || chunk.text.split('\n').count() != chunk.end_line - chunk.start_line + 1
+        || text.split('\n').count() != chunk.end_line - chunk.start_line + 1
     {
         return None;
     }
+    let start = chunk.start_line;
     Some(
-        chunk
-            .text
-            .split('\n')
+        text.split('\n')
             .enumerate()
-            .map(move |(offset, text)| (chunk.start_line + offset, text)),
+            .map(move |(offset, text)| (start + offset, text)),
     )
+}
+/// Where each file's chunks sit in a chunk array that is sorted by path.
+pub(crate) struct FileRanges {
+    /// The first chunk of each file, in order, then the number of chunks.
+    starts: Vec<u32>,
+    /// Each file's names, in the same order, when known.
+    tokens: Option<Vec<RecordedNames>>,
+    /// Whose word numbers those names are.
+    words: WordNumbers,
+}
+/// What a file's record knows of its names: each list sorted, distinct
+/// word numbers.
+#[derive(Clone)]
+pub(crate) struct RecordedNames {
+    /// Every ASCII identifier token of the file's chunks.
+    pub identifiers: Arc<[u32]>,
+    /// The names that link files (`connected::declared_names`).
+    pub declared: Arc<[u32]>,
+    /// The names a definition lookup's cheap filter finds here
+    /// (`context::candidate_names`).
+    pub candidates: Arc<[u32]>,
+    /// The names of the declarations a reading of the file finds
+    /// (`context::declaration_names`); empty when it has no candidates.
+    pub definitions: Arc<[u32]>,
+}
+/// Which table a record's word numbers come from.
+#[derive(Clone)]
+pub(crate) enum WordNumbers {
+    /// This process's own.
+    Process,
+    /// The saved index's.
+    Stored(Arc<StoredIndex>),
+}
+impl WordNumbers {
+    /// The number of each word, where it has one. `None`: not known now.
+    fn numbers(&self, words: &[&str]) -> Option<Vec<Option<u32>>> {
+        match self {
+            Self::Process => Some(words.iter().map(|word| known_word(word)).collect()),
+            Self::Stored(index) => index.numbers(words),
+        }
+    }
+    /// The words behind numbers, in the order given; empty for an unknown
+    /// number. `None`: they cannot be read now.
+    pub(crate) fn names_of(&self, numbers: &[u32]) -> Option<Vec<Arc<str>>> {
+        match self {
+            Self::Process => {
+                let words = words_table().read().unwrap_or_else(PoisonError::into_inner);
+                Some(
+                    numbers
+                        .iter()
+                        .map(|&id| {
+                            words
+                                .names
+                                .get(id as usize)
+                                .cloned()
+                                .unwrap_or_else(|| Arc::from(""))
+                        })
+                        .collect(),
+                )
+            }
+            Self::Stored(index) => Some(index.names(numbers)?.into_iter().map(Arc::from).collect()),
+        }
+    }
+}
+type RangeRegistry = RwLock<HashMap<usize, (usize, Arc<FileRanges>)>>;
+/// File ranges of the chunk arrays of live snapshots, by the array's address.
+fn range_registry() -> &'static RangeRegistry {
+    static RANGES: OnceLock<RangeRegistry> = OnceLock::new();
+    RANGES.get_or_init(RwLock::default)
+}
+/// Keeps a chunk array's file ranges findable by `file_chunks`. Dropping it
+/// forgets them; do that before the array is changed or freed.
+pub(crate) struct RegisteredRanges {
+    address: usize,
+}
+impl Drop for RegisteredRanges {
+    fn drop(&mut self) {
+        range_registry()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.address);
+    }
+}
+/// Record where each file's chunks sit in `chunks`, so `file_chunks` need
+/// not walk all of them. `None` (and nothing recorded) unless the array is
+/// in strictly ascending path order with each file's chunks together.
+///
+/// `files`: the path, chunk count and names of every file with a record, in
+/// order, with the table their word numbers come from.
+pub(crate) fn register_file_ranges<'a>(
+    chunks: &[Chunk],
+    files: impl IntoIterator<Item = (&'a str, usize, RecordedNames)>,
+    words: WordNumbers,
+) -> Option<RegisteredRanges> {
+    if chunks.is_empty() || u32::try_from(chunks.len()).is_err() {
+        return None;
+    }
+    let mut starts = vec![0u32];
+    for (index, pair) in chunks.windows(2).enumerate() {
+        match compare_text(&pair[0].path, &pair[1].path) {
+            Ordering::Equal => {}
+            Ordering::Less => starts.push(index as u32 + 1),
+            Ordering::Greater => return None,
+        }
+    }
+    starts.push(chunks.len() as u32);
+    // The records of the files that have chunks, which must be these files
+    // in this order; otherwise token lookups are left to a walk.
+    let mut tokens = Vec::with_capacity(starts.len() - 1);
+    let mut aligned = true;
+    for (path, count, names) in files.into_iter().filter(|(_, count, _)| *count > 0) {
+        let at = tokens.len();
+        aligned &= at + 1 < starts.len()
+            && chunks[starts[at] as usize].path == path
+            && (starts[at + 1] - starts[at]) as usize == count;
+        tokens.push(names);
+    }
+    let tokens = (aligned && tokens.len() + 1 == starts.len()).then_some(tokens);
+    let address = chunks.as_ptr() as usize;
+    range_registry()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            address,
+            (
+                chunks.len(),
+                Arc::new(FileRanges {
+                    starts,
+                    tokens,
+                    words,
+                }),
+            ),
+        );
+    Some(RegisteredRanges { address })
+}
+fn recorded_ranges(corpus: &[Chunk]) -> Option<Arc<FileRanges>> {
+    range_registry()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(corpus.as_ptr() as usize))
+        .filter(|(length, _)| *length == corpus.len())
+        .map(|(_, ranges)| Arc::clone(ranges))
+}
+/// Each file's chunks, for the files of `corpus` whose text holds `token` as
+/// a whole ASCII identifier (bounded by anything outside `[A-Za-z0-9_]`), in
+/// corpus order. `None` when that is not known without reading the text:
+/// `token` is not such an identifier, or `corpus` is not a snapshot's chunk
+/// array. The caller then walks every chunk.
+pub fn chunks_with_token<'a>(corpus: &'a [Chunk], token: &str) -> Option<Vec<&'a [Chunk]>> {
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return None;
+    }
+    let ranges = recorded_ranges(corpus)?;
+    let tokens = ranges.tokens.as_ref()?;
+    // Every token of every recorded file has a number; no number, no file.
+    let Some(id) = ranges.words.numbers(&[token])?[0] else {
+        return Some(Vec::new());
+    };
+    Some(
+        tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, names)| names.identifiers.binary_search(&id).is_ok())
+            .map(|(file, _)| {
+                &corpus[ranges.starts[file] as usize..ranges.starts[file + 1] as usize]
+            })
+            .collect(),
+    )
+}
+/// What a snapshot's records know of one file without reading its text.
+pub(crate) struct FileNames<'a> {
+    /// The file's chunks in the corpus.
+    pub chunks: std::ops::Range<usize>,
+    pub path: &'a str,
+    /// Names the file declares (`connected::declared_names`), as word numbers.
+    pub declared: Arc<[u32]>,
+    /// Every ASCII identifier token of its chunks, as sorted word numbers.
+    pub identifiers: Arc<[u32]>,
+}
+/// Every file of a snapshot's chunk array, in corpus order, and what gives
+/// the words behind their numbers. `None` when `corpus` is not such an
+/// array: the caller reads the text instead.
+pub(crate) fn recorded_names(corpus: &[Chunk]) -> Option<(Vec<FileNames<'_>>, WordNumbers)> {
+    let ranges = recorded_ranges(corpus)?;
+    let tokens = ranges.tokens.as_ref()?;
+    Some((
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(file, names)| {
+                let chunks = ranges.starts[file] as usize..ranges.starts[file + 1] as usize;
+                FileNames {
+                    path: &corpus[chunks.start].path,
+                    chunks,
+                    declared: Arc::clone(&names.declared),
+                    identifiers: Arc::clone(&names.identifiers),
+                }
+            })
+            .collect(),
+        ranges.words.clone(),
+    ))
+}
+
+/// As `chunks_with_token`, for the files that hold any of `tokens`: each file
+/// once, in corpus order. `None` when any one of them cannot be looked up.
+pub fn chunks_with_any_token<'a, 't>(
+    corpus: &'a [Chunk],
+    tokens: impl IntoIterator<Item = &'t str>,
+) -> Option<Vec<&'a [Chunk]>> {
+    let tokens: Vec<&str> = tokens.into_iter().collect();
+    // With many tokens, each file's tokens are looked up among them rather
+    // than each of them among every file's.
+    const MANY: usize = 32;
+    if tokens.len() > MANY {
+        if tokens.iter().any(|token| {
+            token.is_empty()
+                || !token
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }) {
+            return None;
+        }
+        let ranges = recorded_ranges(corpus)?;
+        let files = ranges.tokens.as_ref()?;
+        let wanted: HashSet<u32> = ranges
+            .words
+            .numbers(&tokens)?
+            .into_iter()
+            .flatten()
+            .collect();
+        return Some(
+            files
+                .iter()
+                .enumerate()
+                .filter(|(_, names)| names.identifiers.iter().any(|id| wanted.contains(id)))
+                .map(|(file, _)| {
+                    &corpus[ranges.starts[file] as usize..ranges.starts[file + 1] as usize]
+                })
+                .collect(),
+        );
+    }
+    let mut runs: Vec<&[Chunk]> = Vec::new();
+    for token in tokens {
+        runs.extend(chunks_with_token(corpus, token)?);
+    }
+    // Runs are parts of one array, so their addresses give corpus order.
+    runs.sort_unstable_by_key(|run| run.as_ptr() as usize);
+    runs.dedup_by_key(|run| run.as_ptr() as usize);
+    Some(runs)
+}
+/// Each file's chunks, for the files of `corpus` whose record lists any of
+/// `names` among its candidates (`context::candidate_names`), in corpus
+/// order, and whether any of them names a declaration that a reading of the
+/// file finds (`context::declaration_names`). No text is read. `None` when
+/// `corpus` is not a snapshot's chunk array or the names cannot be looked up
+/// now: the caller reads the text instead.
+pub fn chunks_defining_any<'a, 't>(
+    corpus: &'a [Chunk],
+    names: impl IntoIterator<Item = &'t str>,
+) -> Option<Vec<(&'a [Chunk], bool)>> {
+    let ranges = recorded_ranges(corpus)?;
+    let files = ranges.tokens.as_ref()?;
+    let names: Vec<&str> = names.into_iter().collect();
+    // Every name a record lists has a number; no number, no file.
+    let mut wanted: Vec<u32> = ranges
+        .words
+        .numbers(&names)?
+        .into_iter()
+        .flatten()
+        .collect();
+    wanted.sort_unstable();
+    // The shorter list is looked up in the longer.
+    let any = |held: &[u32]| {
+        let (few, many) = if held.len() < wanted.len() {
+            (held, &wanted[..])
+        } else {
+            (&wanted[..], held)
+        };
+        few.iter().any(|id| many.binary_search(id).is_ok())
+    };
+    Some(
+        files
+            .iter()
+            .enumerate()
+            .filter(|(_, held)| any(&held.candidates))
+            .map(|(file, held)| {
+                (
+                    &corpus[ranges.starts[file] as usize..ranges.starts[file + 1] as usize],
+                    any(&held.definitions),
+                )
+            })
+            .collect(),
+    )
+}
+/// The chunks of `path` in `corpus`, in corpus order. A snapshot's chunk
+/// array is looked up by its recorded file ranges; any other slice is walked.
+pub fn file_chunks<'a, 'p>(
+    corpus: &'a [Chunk],
+    path: &'p str,
+) -> impl Iterator<Item = &'a Chunk> + use<'a, 'p> {
+    let range = match recorded_ranges(corpus) {
+        Some(ranges) => {
+            let files = ranges.starts.len() - 1;
+            let file = ranges.starts[..files].partition_point(|&start| {
+                compare_text(&corpus[start as usize].path, path) == Ordering::Less
+            });
+            if file < files && corpus[ranges.starts[file] as usize].path == path {
+                ranges.starts[file] as usize..ranges.starts[file + 1] as usize
+            } else {
+                0..0
+            }
+        }
+        None => 0..corpus.len(),
+    };
+    corpus[range].iter().filter(move |chunk| chunk.path == path)
 }
 /// One file's lines by number, rebuilt from the chunks of `path`. `None`
 /// when a chunk's text does not match its line range, two chunks disagree
@@ -213,7 +546,7 @@ pub fn file_lines<'a>(
 ) -> Option<std::collections::BTreeMap<usize, &'a str>> {
     let mut lines = std::collections::BTreeMap::new();
     let mut bytes = 0usize;
-    for chunk in corpus.iter().filter(|chunk| chunk.path == path) {
+    for chunk in file_chunks(corpus, path) {
         bytes += chunk.text.len();
         if bytes > max_bytes || deadline.is_some_and(|end| std::time::Instant::now() > end) {
             return None;
@@ -337,8 +670,17 @@ pub fn import_lines(path: &str, lines: &[&str]) -> Vec<bool> {
     }
     mask
 }
+/// The order of the texts' UTF-16 code units.
 pub fn compare_text(a: &str, b: &str) -> Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    // That is the order of their bytes, except where the first difference
+    // sets a character from U+E000 up (first byte 0xEE or more) against one
+    // past U+FFFF, which UTF-16 writes as a pair of smaller units.
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    match x.iter().zip(y).position(|(x, y)| x != y) {
+        None => x.len().cmp(&y.len()),
+        Some(at) if x[at] < 0xEE && y[at] < 0xEE => x[at].cmp(&y[at]),
+        Some(_) => a.encode_utf16().cmp(b.encode_utf16()),
+    }
 }
 pub fn compare_chunks(a: &Chunk, b: &Chunk) -> Ordering {
     b.lexical_score
@@ -388,7 +730,7 @@ pub fn chunk_text(path: &str, text: &str) -> Vec<Chunk> {
                 path: path.into(),
                 start_line: start + 1,
                 end_line: end,
-                text: lines[start..end].join("\n"),
+                text: lines[start..end].join("\n").into(),
                 lexical_score: 0.0,
             });
             if end == section_end {
@@ -471,7 +813,7 @@ pub fn chunk_by_definitions(
                 path: path.into(),
                 start_line: start + 1,
                 end_line: end,
-                text: lines[start..end].join("\n"),
+                text: lines[start..end].join("\n").into(),
                 lexical_score: 0.0,
             });
             if end == section_end {
@@ -547,7 +889,7 @@ pub fn chunk_definitions(
                 path: path.into(),
                 start_line: start + 1,
                 end_line: piece_end,
-                text: lines[start..piece_end].join("\n"),
+                text: lines[start..piece_end].join("\n").into(),
                 lexical_score: 0.0,
             });
             if piece_end == end {
@@ -618,14 +960,76 @@ pub fn fuse_rankings(raw: Vec<Chunk>, focused: Vec<Chunk>) -> Vec<Chunk> {
     fused.into_iter().map(|(_, _, chunk)| chunk).collect()
 }
 
-fn normalize(term: String, stems: &mut HashMap<String, String>) -> String {
-    stems.entry(term).or_insert_with_key(|s| stemmer(s)).clone()
+/// Every word and name is kept once for the whole process; fields and sets
+/// hold its number. Numbers are handed out in arrival order, so they differ
+/// between runs: nothing may depend on their value or order.
+#[derive(Default)]
+struct Words {
+    ids: HashMap<Arc<str>, u32>,
+    names: Vec<Arc<str>>,
+}
+fn words_table() -> &'static RwLock<Words> {
+    static WORDS: OnceLock<RwLock<Words>> = OnceLock::new();
+    WORDS.get_or_init(RwLock::default)
+}
+fn known_word(name: &str) -> Option<u32> {
+    words_table()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ids
+        .get(name)
+        .copied()
+}
+fn word_id(name: &str) -> u32 {
+    if let Some(id) = known_word(name) {
+        return id;
+    }
+    let mut words = words_table()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(&id) = words.ids.get(name) {
+        return id;
+    }
+    let id = u32::try_from(words.names.len()).expect("fewer than 2^32 distinct words");
+    let name: Arc<str> = name.into();
+    words.names.push(Arc::clone(&name));
+    words.ids.insert(name, id);
+    id
+}
+#[cfg(test)]
+fn word_name(id: u32) -> Option<Arc<str>> {
+    words_table()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .names
+        .get(id as usize)
+        .cloned()
+}
+
+/// The number of a token's stem. `stems` remembers tokens already seen.
+fn normalize(term: String, stems: &mut HashMap<String, u32>) -> u32 {
+    *stems
+        .entry(term)
+        .or_insert_with_key(|token| word_id(&stemmer(token)))
 }
 
 /// BM25 over a snapshot: cache tokens once and retain corpus-wide statistics
 /// when filtering candidates. Body, path and declaration names are independent fields.
 pub(crate) struct PreparedCorpus {
     source_chunks: Arc<[Chunk]>,
+    ranker: Ranker,
+}
+/// Where ranking takes its counts from.
+#[derive(Clone)]
+pub(crate) enum Ranker {
+    /// Tables in memory.
+    Held(Arc<Tables>),
+    /// The saved index's word lists, read as a search needs them.
+    Stored(Arc<StoredIndex>),
+}
+/// What ranking knows of a chunk array, apart from the array: shared by
+/// every array that holds the same chunks in the same order.
+pub(crate) struct Tables {
     chunks: Vec<PreparedChunk>,
     content_stats: FieldStats,
     path_stats: FieldStats,
@@ -639,7 +1043,8 @@ struct PreparedChunk {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Symbol {
-    name: String,
+    /// The declared name, as a number in the word table.
+    name: u32,
     field: Arc<Field>,
     #[serde(skip)]
     reference_weight: f64,
@@ -651,9 +1056,26 @@ pub(crate) struct PreparedFile {
     path: String,
     path_field: Arc<Field>,
     chunks: Vec<PreparedChunkFeatures>,
-    // All identifiers, including names with no declaration in the current corpus:
-    // a new declaration can change reference weights in otherwise unchanged files.
-    identifiers: HashSet<String>,
+    // Every ASCII identifier token of the file's chunks, including names with
+    // no declaration in the current corpus: a new declaration can change
+    // reference weights in otherwise unchanged files. Word-table numbers,
+    // sorted and distinct. Kept for every file, so a name's uses can be found
+    // without reading all text.
+    identifiers: Arc<[u32]>,
+    /// The names `connected::declared_names` finds in the file's chunks, as
+    /// sorted, distinct word-table numbers: what links files without reading
+    /// their text again.
+    declared: Arc<[u32]>,
+    /// The names `context::candidate_names` finds in the file's chunks, and
+    /// those of the declarations `context::declaration_names` finds when
+    /// there are any candidates, as sorted, distinct word-table numbers:
+    /// which files a definition lookup has to read.
+    candidates: Arc<[u32]>,
+    definitions: Arc<[u32]>,
+    /// A language whose declarations are indexed as symbols. Only such a
+    /// file's identifiers count as references to a symbol.
+    #[serde(default)]
+    code: bool,
     /// Chunks cover only the file's definitions, not every line (a big parsed
     /// file); gaps between chunks are expected.
     #[serde(default)]
@@ -669,6 +1091,22 @@ struct PreparedChunkFeatures {
 }
 
 impl PreparedFile {
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+    pub(crate) fn names(&self) -> RecordedNames {
+        RecordedNames {
+            identifiers: Arc::clone(&self.identifiers),
+            declared: Arc::clone(&self.declared),
+            candidates: Arc::clone(&self.candidates),
+            definitions: Arc::clone(&self.definitions),
+        }
+    }
+
     /// Reattach cached boundaries to freshly captured source. File hashes are
     /// checked by the caller; chunk hashes and complete range coverage defend
     /// against malformed records without repeating declaration discovery.
@@ -687,83 +1125,296 @@ impl PreparedFile {
             // A definition-chunked file with nothing to chunk is still cached.
             return (self.parse_only && self.matches(&[])).then(Vec::new);
         }
-        let mut previous_end: usize = 0;
-        let mut chunks = Vec::with_capacity(self.chunks.len());
-        for cached in &self.chunks {
-            let start = cached.start_line.checked_sub(1)?;
-            // Definition-only chunks tile each definition, not the file: they
-            // may leave gaps, but they still ascend and never move backwards
-            // by more than the overlap.
-            let tiled = if self.parse_only {
-                start + CHUNK_OVERLAP >= previous_end
-            } else {
-                (chunks.is_empty() && start == 0)
-                    || (!chunks.is_empty()
-                        && (start == previous_end
-                            || previous_end.checked_sub(CHUNK_OVERLAP) == Some(start)))
-            };
-            if cached.end_line <= start
-                || cached.end_line > lines.len()
-                || cached.end_line - start > FUNCTION_CHUNK_LINES
-                || cached.end_line <= previous_end
-                || !tiled
-            {
-                return None;
-            }
-            chunks.push(Chunk {
+        let last = self.tiled()?;
+        if last > lines.len() || !(self.parse_only || last == lines.len()) {
+            return None;
+        }
+        let chunks: Vec<Chunk> = self
+            .chunks
+            .iter()
+            .map(|cached| Chunk {
                 path: path.to_owned(),
                 start_line: cached.start_line,
                 end_line: cached.end_line,
-                text: lines[start..cached.end_line].join("\n"),
+                text: lines[cached.start_line - 1..cached.end_line]
+                    .join("\n")
+                    .into(),
                 lexical_score: 0.0,
-            });
-            previous_end = cached.end_line;
+            })
+            .collect();
+        self.matches(&chunks).then_some(chunks)
+    }
+
+    fn tiled(&self) -> Option<usize> {
+        tiled(
+            self.chunks
+                .iter()
+                .map(|chunk| (chunk.start_line, chunk.end_line)),
+            self.parse_only,
+        )
+    }
+
+    /// The file's chunks, their text left in the saved index `file` reads
+    /// from. The record must be the one saved with that text: nothing here
+    /// can compare them. `None` for boundaries no chunking gives.
+    pub(crate) fn saved_chunks(&self, file: &Arc<SavedFile>) -> Option<Vec<Chunk>> {
+        if !self.sound(None) {
+            return None;
         }
-        ((self.parse_only || previous_end == lines.len()) && self.matches(&chunks))
-            .then_some(chunks)
+        if self.chunks.is_empty() {
+            return Some(Vec::new());
+        }
+        self.tiled()?;
+        self.chunks
+            .iter()
+            .map(|cached| {
+                Some(Chunk {
+                    path: self.path.clone(),
+                    start_line: cached.start_line,
+                    end_line: cached.end_line,
+                    text: Text::saved(file, cached.start_line, cached.end_line)?,
+                    lexical_score: 0.0,
+                })
+            })
+            .collect()
     }
 
     /// Reject incompatible/corrupt records without repeating tokenization or stemming.
     pub(crate) fn matches(&self, chunks: &[Chunk]) -> bool {
-        self.chunks.len() == chunks.len()
-            && self.path_field.valid_for(self.path.len())
-            && self.identifiers.iter().all(|name| {
-                !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        self.chunks.len() == chunks.len() && self.sound(Some(chunks))
+    }
+
+    /// Whether the record could have been prepared from `chunks`, or, with
+    /// none at hand, from any text at all.
+    fn sound(&self, chunks: Option<&[Chunk]>) -> bool {
+        let words = words_table().read().unwrap_or_else(PoisonError::into_inner);
+        let name = |id: u32| words.names.get(id as usize).map(|name| &**name);
+        self.path_field.valid_for(self.path.len(), &words)
+            && [
+                &self.identifiers,
+                &self.declared,
+                &self.candidates,
+                &self.definitions,
+            ]
+            .into_iter()
+            .all(|names| {
+                names.windows(2).all(|pair| pair[0] < pair[1])
+                    && names.iter().all(|&id| {
+                        name(id).is_some_and(|name| {
+                            !name.is_empty()
+                                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        })
+                    })
             })
-            && self.chunks.iter().zip(chunks).all(|(prepared, chunk)| {
-                chunk.path == self.path
-                    && prepared.start_line == chunk.start_line
-                    && prepared.end_line == chunk.end_line
-                    && prepared.source_digest
-                        == <[u8; 32]>::from(Sha256::digest(chunk.text.as_bytes()))
-                    && prepared.content.valid_for(chunk.text.len())
-                    && prepared.symbols.len() <= chunk.text.len()
+            && self
+                .declared
+                .iter()
+                .chain(self.candidates.iter())
+                .all(|id| self.identifiers.binary_search(id).is_ok())
+            && self.chunks.iter().enumerate().all(|(index, prepared)| {
+                let chunk = chunks.map(|chunks| &chunks[index]);
+                // Without the text, only what holds for every text is checked.
+                let text = chunk.map(|chunk| chunk.text.as_str());
+                let bytes = text.map_or(usize::MAX, str::len);
+                chunk.is_none_or(|chunk| {
+                    chunk.path == self.path
+                        && prepared.start_line == chunk.start_line
+                        && prepared.end_line == chunk.end_line
+                        && prepared.source_digest
+                            == <[u8; 32]>::from(Sha256::digest(chunk.text.as_bytes()))
+                }) && prepared.content.valid_for(bytes, &words)
+                    && prepared.symbols.len() <= bytes
                     && prepared.symbols.iter().all(|symbol| {
-                        !symbol.name.is_empty()
-                            && chunk.text.contains(&symbol.name)
-                            && symbol.field.valid_for(symbol.name.len())
+                        name(symbol.name).is_some_and(|name| {
+                            !name.is_empty()
+                                && text.is_none_or(|text| text.contains(name))
+                                && symbol.field.valid_for(name.len(), &words)
+                        })
                     })
             })
     }
+
+    /// Every word-table number this record holds.
+    fn word_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        let fields =
+            std::iter::once(&self.path_field).chain(self.chunks.iter().flat_map(|chunk| {
+                std::iter::once(&chunk.content)
+                    .chain(chunk.symbols.iter().map(|symbol| &symbol.field))
+            }));
+        fields
+            .flat_map(|field| field.entries.iter().map(|&(id, _)| id))
+            .chain(self.identifiers.iter().copied())
+            .chain(self.declared.iter().copied())
+            .chain(self.candidates.iter().copied())
+            .chain(self.definitions.iter().copied())
+            .chain(
+                self.chunks
+                    .iter()
+                    .flat_map(|chunk| chunk.symbols.iter().map(|symbol| symbol.name)),
+            )
+    }
+
+    /// A copy with every word number replaced through `map`, as it is saved
+    /// under another table's numbers. `None`: a number `map` does not cover.
+    pub(crate) fn renumbered(&self, map: &[u32]) -> Option<Self> {
+        let mut copy = self.clone();
+        copy.renumber(map)?;
+        Some(copy)
+    }
+
+    /// Replace every word number through `map` (old number -> new), as when
+    /// a record written by another process is read. `None`: a number `map`
+    /// does not cover, so the record cannot be used.
+    fn renumber(&mut self, map: &[u32]) -> Option<()> {
+        let to = |id: u32| map.get(id as usize).copied().filter(|&new| new != u32::MAX);
+        let field = |field: &mut Arc<Field>| -> Option<()> {
+            let field = Arc::make_mut(field);
+            for entry in field.entries.iter_mut() {
+                entry.0 = to(entry.0)?;
+            }
+            field.entries.sort_unstable_by_key(|&(id, _)| id);
+            Some(())
+        };
+        field(&mut self.path_field)?;
+        for chunk in &mut self.chunks {
+            field(&mut chunk.content)?;
+            for symbol in &mut chunk.symbols {
+                symbol.name = to(symbol.name)?;
+                field(&mut symbol.field)?;
+            }
+        }
+        for names in [
+            &mut self.identifiers,
+            &mut self.declared,
+            &mut self.candidates,
+            &mut self.definitions,
+        ] {
+            let mut renumbered = names.to_vec();
+            for id in renumbered.iter_mut() {
+                *id = to(*id)?;
+            }
+            renumbered.sort_unstable();
+            *names = renumbered.into();
+        }
+        Some(())
+    }
 }
 
-fn words(text: &str, stems: &mut HashMap<String, String>) -> Field {
-    let mut field = Field::default();
-    for token in tokenize(text) {
-        *field.counts.entry(normalize(token, stems)).or_default() += 1;
-        field.length += 1;
+/// The last line that chunks with these (first line, last line) cover, when
+/// the boundaries are those of a chunking: ascending, each of a chunk's
+/// size, and tiling the file (a definition-chunked file, `parse_only`, may
+/// leave gaps). `None` otherwise, or with no chunks.
+fn tiled(chunks: impl IntoIterator<Item = (usize, usize)>, parse_only: bool) -> Option<usize> {
+    let mut previous_end: usize = 0;
+    for (index, (start_line, end_line)) in chunks.into_iter().enumerate() {
+        let start = start_line.checked_sub(1)?;
+        // Definition-only chunks tile each definition, not the file: they
+        // may leave gaps, but they still ascend and never move backwards
+        // by more than the overlap.
+        let tiled = if parse_only {
+            start + CHUNK_OVERLAP >= previous_end
+        } else {
+            (index == 0 && start == 0)
+                || (index > 0
+                    && (start == previous_end
+                        || previous_end.checked_sub(CHUNK_OVERLAP) == Some(start)))
+        };
+        if end_line <= start
+            || end_line - start > FUNCTION_CHUNK_LINES
+            || end_line <= previous_end
+            || !tiled
+        {
+            return None;
+        }
+        previous_end = end_line;
     }
-    field
+    (previous_end > 0).then_some(previous_end)
+}
+
+/// Counts and estimated megabytes of what a set of records holds, for the
+/// memory diagnostic.
+#[cfg(test)]
+pub(crate) fn memory_of<'a>(
+    files: impl IntoIterator<Item = &'a PreparedFile>,
+) -> serde_json::Value {
+    use std::mem::size_of;
+    const BLOCK: usize = 16;
+    let (mut fields, mut entries, mut symbols, mut identifiers) = (0usize, 0usize, 0usize, 0usize);
+    for file in files {
+        let mut field = |field: &Arc<Field>| {
+            fields += 1;
+            entries += field.entries.len();
+        };
+        field(&file.path_field);
+        for chunk in &file.chunks {
+            field(&chunk.content);
+            symbols += chunk.symbols.len();
+            for symbol in &chunk.symbols {
+                field(&symbol.field);
+            }
+        }
+        identifiers += file.identifiers.len();
+    }
+    let words = words_table().read().unwrap_or_else(PoisonError::into_inner);
+    let table: usize = words
+        .names
+        .iter()
+        .map(|name| 2 * (name.len() + 16 + BLOCK) + 24)
+        .sum();
+    let mb = |bytes: usize| (bytes as f64 / 1e6 * 10.0).round() / 10.0;
+    serde_json::json!({
+        "fields": fields, "entries": entries,
+        "fieldsMb": mb(fields * (size_of::<Field>() + 2 * BLOCK) + entries * 8),
+        "symbols": symbols, "symbolsMb": mb(symbols * size_of::<Symbol>()),
+        "identifiers": identifiers, "identifiersMb": mb(identifiers * 4),
+        "words": words.names.len(), "wordTableMb": mb(table),
+    })
+}
+
+/// The words a set of records uses, by number: what a reader in another
+/// process needs to give the same words its own numbers.
+pub(crate) fn used_words<'a>(
+    files: impl IntoIterator<Item = &'a PreparedFile>,
+) -> Vec<(u32, String)> {
+    let mut used: Vec<u32> = files.into_iter().flat_map(PreparedFile::word_ids).collect();
+    used.sort_unstable();
+    used.dedup();
+    let words = words_table().read().unwrap_or_else(PoisonError::into_inner);
+    used.into_iter()
+        .filter_map(|id| Some((id, words.names.get(id as usize)?.to_string())))
+        .collect()
+}
+
+fn words(text: &str, stems: &mut HashMap<String, u32>) -> Field {
+    let mut ids: Vec<u32> = tokenize(text)
+        .into_iter()
+        .map(|token| normalize(token, stems))
+        .collect();
+    let length = ids.len();
+    ids.sort_unstable();
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+    for id in ids {
+        match entries.last_mut() {
+            Some((last, count)) if *last == id => *count += 1,
+            _ => entries.push((id, 1)),
+        }
+    }
+    Field {
+        entries: entries.into(),
+        length,
+    }
 }
 
 /// Shares stemming work across changed files during one workspace refresh.
 #[derive(Default)]
 pub(crate) struct FilePreparer {
-    stems: HashMap<String, String>,
+    stems: HashMap<String, u32>,
+    names: HashMap<String, u32>,
 }
 impl FilePreparer {
     pub(crate) fn prepare_file(&mut self, chunks: &[Chunk]) -> PreparedFile {
-        prepare_file_with_stems(chunks, &mut self.stems)
+        let path = chunks.first().map_or("", |chunk| chunk.path.as_str());
+        prepare_chunks_with_stems(path, chunks, self, false)
     }
     /// For chunks that cover only a file's definitions (see `chunk_definitions`).
     pub(crate) fn prepare_definition_chunks(
@@ -771,7 +1422,16 @@ impl FilePreparer {
         path: &str,
         chunks: &[Chunk],
     ) -> PreparedFile {
-        prepare_chunks_with_stems(path, chunks, &mut self.stems, true)
+        prepare_chunks_with_stems(path, chunks, self, true)
+    }
+    /// The number of an exact name, remembering names already seen.
+    fn name(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.names.get(name) {
+            return id;
+        }
+        let id = word_id(name);
+        self.names.insert(name.to_owned(), id);
+        id
     }
 }
 
@@ -780,17 +1440,12 @@ fn prepare_file(chunks: &[Chunk]) -> PreparedFile {
     FilePreparer::default().prepare_file(chunks)
 }
 
-fn prepare_file_with_stems(chunks: &[Chunk], stems: &mut HashMap<String, String>) -> PreparedFile {
-    let path = chunks.first().map_or("", |chunk| chunk.path.as_str());
-    prepare_chunks_with_stems(path, chunks, stems, false)
-}
-
 /// `path` is given, not taken from the chunks: a definition-chunked file may
 /// have no chunks at all, and two such files must not share an empty path.
 fn prepare_chunks_with_stems(
     path: &str,
     chunks: &[Chunk],
-    stems: &mut HashMap<String, String>,
+    preparer: &mut FilePreparer,
     parse_only: bool,
 ) -> PreparedFile {
     debug_assert!(chunks.iter().all(|chunk| chunk.path == path));
@@ -800,18 +1455,26 @@ fn prepare_chunks_with_stems(
     } else {
         &patterns().symbol
     };
-    let mut identifiers = HashSet::new();
+    let mut identifiers: Vec<u32> = Vec::new();
+    let mut declared: Vec<u32> = Vec::new();
+    let mut candidates: Vec<u32> = Vec::new();
     let prepared = chunks
         .iter()
         .map(|chunk| {
+            for name in chunk
+                .text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|name| !name.is_empty())
+            {
+                identifiers.push(preparer.name(name));
+            }
+            for name in crate::connected::declared_names(&chunk.text) {
+                declared.push(preparer.name(name));
+            }
+            for name in crate::context::candidate_names(path, &chunk.text) {
+                candidates.push(preparer.name(name));
+            }
             let symbols = if supported {
-                identifiers.extend(
-                    chunk
-                        .text
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned),
-                );
                 pattern
                     .captures_iter(&chunk.text)
                     .flat_map(|captures| {
@@ -819,12 +1482,12 @@ fn prepare_chunks_with_stems(
                             .iter()
                             .skip(1)
                             .flatten()
-                            .map(|name| name.as_str().to_owned())
+                            .map(|name| name.as_str())
                             .collect::<Vec<_>>()
                     })
                     .map(|name| Symbol {
-                        field: Arc::new(words(&name, stems)),
-                        name,
+                        field: Arc::new(words(name, &mut preparer.stems)),
+                        name: preparer.name(name),
                         reference_weight: 1.0,
                     })
                     .collect()
@@ -835,16 +1498,37 @@ fn prepare_chunks_with_stems(
                 start_line: chunk.start_line,
                 end_line: chunk.end_line,
                 source_digest: Sha256::digest(chunk.text.as_bytes()).into(),
-                content: Arc::new(words(&chunk.text, stems)),
+                content: Arc::new(words(&chunk.text, &mut preparer.stems)),
                 symbols,
             }
         })
         .collect();
+    identifiers.sort_unstable();
+    identifiers.dedup();
+    declared.sort_unstable();
+    declared.dedup();
+    candidates.sort_unstable();
+    candidates.dedup();
+    // A file without candidates is never looked at for a definition.
+    let mut definitions: Vec<u32> = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        crate::context::declaration_names(path, chunks)
+            .iter()
+            .map(|name| preparer.name(name))
+            .collect()
+    };
+    definitions.sort_unstable();
+    definitions.dedup();
     PreparedFile {
         path: path.to_owned(),
-        path_field: Arc::new(words(path, stems)),
+        path_field: Arc::new(words(path, &mut preparer.stems)),
         chunks: prepared,
-        identifiers,
+        identifiers: identifiers.into(),
+        declared: declared.into(),
+        candidates: candidates.into(),
+        definitions: definitions.into(),
+        code: supported,
         parse_only,
     }
 }
@@ -980,92 +1664,66 @@ fn fuse_candidates(mut candidates: Vec<Candidate<'_>>) -> Vec<Chunk> {
     }
     ranked
 }
+/// One field of one document: how often each word occurs in it.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Field {
-    counts: HashMap<String, usize>,
+    /// (word number, count), sorted by number, each number once.
+    entries: Box<[(u32, u32)]>,
     length: usize,
 }
 impl Field {
-    fn valid_for(&self, source_bytes: usize) -> bool {
+    fn count(&self, word: u32) -> u32 {
+        self.entries
+            .binary_search_by_key(&word, |&(id, _)| id)
+            .map_or(0, |at| self.entries[at].1)
+    }
+    fn valid_for(&self, source_bytes: usize, words: &Words) -> bool {
         self.length <= source_bytes
+            && self.entries.windows(2).all(|pair| pair[0].0 < pair[1].0)
             && self
-                .counts
-                .values()
-                .all(|&count| count > 0 && count <= self.length)
+                .entries
+                .iter()
+                .all(|&(_, count)| count > 0 && count as usize <= self.length)
             && self
-                .counts
-                .values()
-                .try_fold(0usize, |sum, &count| sum.checked_add(count))
+                .entries
+                .iter()
+                .try_fold(0usize, |sum, &(_, count)| sum.checked_add(count as usize))
                 == Some(self.length)
-            && self.counts.keys().all(|term| {
-                !term.is_empty()
-                    && term.len() <= source_bytes
-                    && term
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && self.entries.iter().all(|&(id, _)| {
+                words.names.get(id as usize).is_some_and(|term| {
+                    !term.is_empty()
+                        && term.len() <= source_bytes
+                        && term
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                })
             })
     }
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// Corpus-wide counts for one field. `frequencies[word]` is the number of
+/// documents whose field holds that word.
+#[derive(Clone, Default)]
 struct FieldStats {
     documents: usize,
     total_length: usize,
-    frequencies: HashMap<String, usize>,
-}
-
-/// Only corpus-wide data is saved here; token fields remain in PreparedFile.
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct PreparedStatistics {
-    content: FieldStats,
-    path: FieldStats,
-    symbol: FieldStats,
-    reference_weights: Vec<Vec<f64>>,
+    frequencies: Vec<u32>,
 }
 
 impl FieldStats {
-    fn valid_for<'a>(&self, fields: impl Iterator<Item = &'a Field>) -> bool {
-        let mut documents = 0usize;
-        let mut total_length = 0usize;
-        for field in fields {
-            documents += 1;
-            let Some(length) = total_length.checked_add(field.length) else {
-                return false;
-            };
-            total_length = length;
-            if field
-                .counts
-                .keys()
-                .any(|term| !self.frequencies.contains_key(term))
-            {
-                return false;
-            }
-        }
-        self.documents == documents
-            && self.total_length == total_length
-            && self
-                .frequencies
-                .values()
-                .all(|&count| count > 0 && count <= documents)
-            && self.frequencies.keys().all(|term| {
-                !term.is_empty()
-                    && term
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            })
-    }
-
     fn add(&mut self, field: &Field) {
         self.documents += 1;
         self.total_length += field.length;
-        for term in field.counts.keys() {
-            if let Some(frequency) = self.frequencies.get_mut(term) {
-                *frequency += 1;
-            } else {
-                self.frequencies.insert(term.clone(), 1);
+        for &(word, _) in field.entries.iter() {
+            let word = word as usize;
+            if self.frequencies.len() <= word {
+                self.frequencies.resize(word + 1, 0);
             }
+            self.frequencies[word] += 1;
         }
     }
-    fn score(&self, field: &Field, terms: &[String]) -> f64 {
+    /// `terms`: the question's words in the order their scores are added;
+    /// `None` is a word no document holds.
+    fn score(&self, field: &Field, terms: &[Option<u32>]) -> f64 {
         if self.total_length == 0 || field.length == 0 {
             return 0.0;
         }
@@ -1078,11 +1736,14 @@ impl FieldStats {
         terms
             .iter()
             .map(|term| {
-                let tf = *field.counts.get(term).unwrap_or(&0) as f64;
+                let Some(term) = *term else {
+                    return 0.0;
+                };
+                let tf = f64::from(field.count(term));
                 if tf == 0.0 {
                     return 0.0;
                 }
-                let df = self.frequencies[term] as f64;
+                let df = f64::from(self.frequencies[term as usize]);
                 let idf = (1.0 + (self.documents as f64 - df + 0.5) / (df + 0.5)).ln();
                 idf * (tf * (K1 + 1.0) / (tf + norm))
             })
@@ -1090,94 +1751,6 @@ impl FieldStats {
     }
 }
 impl PreparedCorpus {
-    pub(crate) fn statistics(&self) -> PreparedStatistics {
-        PreparedStatistics {
-            content: self.content_stats.clone(),
-            path: self.path_stats.clone(),
-            symbol: self.symbol_stats.clone(),
-            reference_weights: self
-                .chunks
-                .iter()
-                .map(|chunk| {
-                    chunk
-                        .symbols
-                        .iter()
-                        .map(|symbol| symbol.reference_weight)
-                        .collect()
-                })
-                .collect(),
-        }
-    }
-
-    /// An unchanged workspace can reuse its corpus statistics. This path is
-    /// intentionally restricted to ordered, distinct source chunks from the
-    /// workspace cache; the general constructor still accepts arbitrary input.
-    pub(crate) fn from_cached_statistics<'a>(
-        source_chunks: Arc<[Chunk]>,
-        files: impl IntoIterator<Item = &'a PreparedFile>,
-        statistics: &PreparedStatistics,
-    ) -> Result<Self> {
-        let mut chunks = Vec::with_capacity(source_chunks.len());
-        for file in files {
-            for features in &file.chunks {
-                let index = chunks.len();
-                let source = source_chunks
-                    .get(index)
-                    .context("Missing cached source chunk")?;
-                if source.path != file.path
-                    || source.start_line != features.start_line
-                    || source.end_line != features.end_line
-                {
-                    bail!("Cached corpus boundaries mismatch");
-                }
-                let weights = statistics
-                    .reference_weights
-                    .get(index)
-                    .context("Missing cached reference weights")?;
-                if weights.len() != features.symbols.len()
-                    || weights
-                        .iter()
-                        .any(|weight| !weight.is_finite() || !(1.0..=3.0).contains(weight))
-                {
-                    bail!("Invalid cached reference weights");
-                }
-                let mut symbols = features.symbols.clone();
-                for (symbol, weight) in symbols.iter_mut().zip(weights) {
-                    symbol.reference_weight = *weight;
-                }
-                chunks.push(PreparedChunk {
-                    source_index: index,
-                    content: Arc::clone(&features.content),
-                    path: Arc::clone(&file.path_field),
-                    symbols,
-                });
-            }
-        }
-        if chunks.len() != source_chunks.len()
-            || statistics.reference_weights.len() != chunks.len()
-            || !statistics
-                .content
-                .valid_for(chunks.iter().map(|c| c.content.as_ref()))
-            || !statistics
-                .path
-                .valid_for(chunks.iter().map(|c| c.path.as_ref()))
-            || !statistics.symbol.valid_for(
-                chunks
-                    .iter()
-                    .flat_map(|c| c.symbols.iter().map(|s| s.field.as_ref())),
-            )
-        {
-            bail!("Invalid cached corpus statistics");
-        }
-        Ok(Self {
-            source_chunks,
-            chunks,
-            content_stats: statistics.content.clone(),
-            path_stats: statistics.path.clone(),
-            symbol_stats: statistics.symbol.clone(),
-        })
-    }
-
     pub(crate) fn new(chunks: &[Chunk]) -> Self {
         let mut by_path: HashMap<&str, Vec<Chunk>> = HashMap::new();
         let mut paths = Vec::new();
@@ -1208,6 +1781,37 @@ impl PreparedCorpus {
         chunks: Arc<[Chunk]>,
         files: impl IntoIterator<Item = &'a PreparedFile>,
     ) -> Result<Self> {
+        let tables = Arc::new(Tables::from_files(&chunks, files)?);
+        Ok(Self::assembled(chunks, Ranker::Held(tables)))
+    }
+
+    /// `ranker` must have been built from chunks with the paths and lines of
+    /// `chunks`, in this order.
+    pub(crate) fn assembled(chunks: Arc<[Chunk]>, ranker: Ranker) -> Self {
+        Self {
+            source_chunks: chunks,
+            ranker,
+        }
+    }
+
+    pub(crate) fn ranker(&self) -> &Ranker {
+        &self.ranker
+    }
+
+    /// The tables in memory, for tests that look into them.
+    #[cfg(test)]
+    fn tables(&self) -> &Tables {
+        match &self.ranker {
+            Ranker::Held(tables) => tables,
+            Ranker::Stored(_) => panic!("ranking reads the saved index"),
+        }
+    }
+}
+impl Tables {
+    pub(crate) fn from_files<'a>(
+        chunks: &[Chunk],
+        files: impl IntoIterator<Item = &'a PreparedFile>,
+    ) -> Result<Self> {
         let mut prepared_files = HashMap::new();
         for file in files {
             if prepared_files.insert(file.path.as_str(), file).is_some() {
@@ -1215,7 +1819,10 @@ impl PreparedCorpus {
             }
         }
         let mut offsets: HashMap<&str, usize> = HashMap::new();
-        let mut seen = HashSet::new();
+        // Chunks already taken for a (path, lines) key. Their text is compared
+        // only when a key repeats: a rebuild neither hashes the whole corpus
+        // nor reads text that is kept in the saved index.
+        let mut seen: HashMap<(&str, usize, usize), Vec<&Chunk>> = HashMap::new();
         let mut content_stats = FieldStats::default();
         let mut path_stats = FieldStats::default();
         let mut symbol_stats = FieldStats::default();
@@ -1232,14 +1839,13 @@ impl PreparedCorpus {
             }
             // Preserve input order and identical-source deduplication from the
             // uncached corpus, including callers that provide interleaved files.
-            if !seen.insert((
-                chunk.path.as_str(),
-                chunk.start_line,
-                chunk.end_line,
-                chunk.text.as_str(),
-            )) {
+            let taken = seen
+                .entry((chunk.path.as_str(), chunk.start_line, chunk.end_line))
+                .or_default();
+            if taken.iter().any(|other| other.text == chunk.text) {
                 continue;
             }
+            taken.push(chunk);
             content_stats.add(&features.content);
             path_stats.add(&file.path_field);
             for symbol in &features.symbols {
@@ -1259,64 +1865,52 @@ impl PreparedCorpus {
             bail!("Prepared file chunk count does not match source");
         }
         // Rebuild corpus-wide statistics when any file changes. Each file gets
-        // at most one reference vote, regardless of overlapping/repeated chunks.
-        let mut references: HashMap<&str, usize> = prepared_files
-            .values()
-            .flat_map(|file| file.chunks.iter())
-            .flat_map(|chunk| chunk.symbols.iter().map(|symbol| symbol.name.as_str()))
-            .map(|name| (name, 0))
-            .collect();
-        for file in prepared_files.values() {
-            for identifier in &file.identifiers {
-                if let Some(files) = references.get_mut(identifier.as_str()) {
-                    // identifiers is already distinct within this file, and
-                    // prepared_files has exactly one record per source path.
-                    *files += 1;
+        // at most one reference vote, regardless of overlapping/repeated chunks:
+        // identifiers is distinct within a file, and prepared_files has exactly
+        // one record per source path. `references[name]` counts the files that
+        // mention the name.
+        let mut references: Vec<u32> = Vec::new();
+        for file in prepared_files.values().filter(|file| file.code) {
+            for &identifier in file.identifiers.iter() {
+                let identifier = identifier as usize;
+                if references.len() <= identifier {
+                    references.resize(identifier + 1, 0);
                 }
+                references[identifier] += 1;
             }
         }
         for prepared in &mut prepared_chunks {
             for symbol in &mut prepared.symbols {
                 let own_file = prepared_files[chunks[prepared.source_index].path.as_str()];
-                let own_reference = usize::from(own_file.identifiers.contains(&symbol.name));
-                let other_files = references[symbol.name.as_str()] - own_reference;
+                let own_reference = usize::from(
+                    own_file.code && own_file.identifiers.binary_search(&symbol.name).is_ok(),
+                );
+                let mentioned = references.get(symbol.name as usize).copied().unwrap_or(0);
+                let other_files = mentioned as usize - own_reference;
                 symbol.reference_weight = 1.0 + (other_files as f64).ln_1p().min(2.0);
             }
         }
         Ok(Self {
-            source_chunks: chunks,
             chunks: prepared_chunks,
             content_stats,
             path_stats,
             symbol_stats,
         })
     }
-
-    pub(crate) fn rank(&self, question: &str, include: impl Fn(&Chunk) -> bool) -> Vec<Chunk> {
-        self.rank_with_intent(question, include, RankingIntent::General)
-    }
-
-    pub(crate) fn rank_with_intent(
+}
+impl Tables {
+    /// Every chunk that scores above zero for `terms`, in chunk order.
+    /// `terms` are the question's stems in the order their scores are added.
+    fn candidates<'a>(
         &self,
-        question: &str,
+        chunks: &'a [Chunk],
+        terms: &[String],
         include: impl Fn(&Chunk) -> bool,
-        intent: RankingIntent,
-    ) -> Vec<Chunk> {
-        let mut terms: Vec<String> = tokenize(question)
-            .into_iter()
-            .filter(|s| !STOP_WORDS.contains(&s.as_str()))
-            .map(|s| stemmer(&s))
-            .collect();
-        // Stable floating-point accumulation regardless of HashMap random seeds.
-        terms.sort();
-        terms.dedup();
-        if terms.is_empty() {
-            return vec![];
-        }
-        // Rank borrowed candidates first; clone only the final shortlist.
+    ) -> Vec<Candidate<'a>> {
+        let terms: Vec<Option<u32>> = terms.iter().map(|term| known_word(term)).collect();
         let mut candidates = Vec::new();
         for prepared in &self.chunks {
-            let chunk = &self.source_chunks[prepared.source_index];
+            let chunk = &chunks[prepared.source_index];
             if !include(chunk) {
                 continue;
             }
@@ -1339,6 +1933,37 @@ impl PreparedCorpus {
                 });
             }
         }
+        candidates
+    }
+}
+impl PreparedCorpus {
+    pub(crate) fn rank(&self, question: &str, include: impl Fn(&Chunk) -> bool) -> Vec<Chunk> {
+        self.rank_with_intent(question, include, RankingIntent::General)
+    }
+
+    pub(crate) fn rank_with_intent(
+        &self,
+        question: &str,
+        include: impl Fn(&Chunk) -> bool,
+        intent: RankingIntent,
+    ) -> Vec<Chunk> {
+        let mut terms: Vec<String> = tokenize(question)
+            .into_iter()
+            .filter(|s| !STOP_WORDS.contains(&s.as_str()))
+            .map(|s| stemmer(&s))
+            .collect();
+        // Stable floating-point accumulation regardless of HashMap random seeds.
+        terms.sort();
+        terms.dedup();
+        if terms.is_empty() {
+            return vec![];
+        }
+        let terms_text = terms;
+        // Rank borrowed candidates first; clone only the final shortlist.
+        let candidates = match &self.ranker {
+            Ranker::Held(tables) => tables.candidates(&self.source_chunks, &terms_text, include),
+            Ranker::Stored(index) => index.candidates(&self.source_chunks, &terms_text, include),
+        };
         if !matches!(intent, RankingIntent::Implementation) {
             let mut selected = fuse_candidates(candidates.clone());
             lift_neighbors(&mut selected, &candidates);
@@ -1350,7 +1975,7 @@ impl PreparedCorpus {
         // Tests repeat the vocabulary of what they exercise and outnumber it, so
         // they crowded implementations out of the reserved slots. They still
         // compete in the broad lane, and keep their slots when asked about.
-        let about_tests = terms
+        let about_tests = terms_text
             .iter()
             .any(|term| matches!(term.as_str(), "test" | "spec" | "fixtur"));
         let source = fuse_candidates(
@@ -1381,6 +2006,18 @@ impl PreparedCorpus {
         }
         lift_neighbors(&mut selected, &candidates);
         selected
+    }
+}
+
+/// The reference ranker: plain chunks, prepared once, every chunk scored.
+/// Whatever stores the index must return what this returns, to the last bit.
+pub struct LexicalRanker(PreparedCorpus);
+impl LexicalRanker {
+    pub fn new(chunks: &[Chunk]) -> Self {
+        Self(PreparedCorpus::new(chunks))
+    }
+    pub fn rank_with_intent(&self, question: &str, intent: RankingIntent) -> Vec<Chunk> {
+        self.0.rank_with_intent(question, |_| true, intent)
     }
 }
 
@@ -1433,6 +2070,10 @@ pub(crate) struct WorkspaceFile {
     /// Digest of the captured, BOM-normalized text, reused by syntax facts.
     pub text_digest: [u8; 32],
     pub stamp: Option<SourceStamp>,
+    /// The text was let go after an earlier capture and `text` is empty. The
+    /// file is unchanged since, so the snapshot built from that capture still
+    /// holds its content under the same `digest`.
+    pub retained: bool,
 }
 
 pub(crate) fn workspace_files(cwd: &Path) -> Result<Vec<WorkspaceFile>> {
@@ -1503,17 +2144,32 @@ pub(crate) fn workspace_paths(cwd: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-/// Memory the index takes for a file: this much for each byte of its text,
-/// and this much whatever its size (chunks, word tables, symbols, stamps).
-/// Fitted to the MCP server in December 2026 (11,550 files of 158 MB took
-/// 1.5 GB; 15,954 files of 62 MB took 1.4 GB), then raised by a quarter:
-/// parsed code, which is kept first, costs more than the average file.
-const MEMORY_PER_SOURCE_BYTE: u64 = 6;
-const MEMORY_PER_FILE: u64 = 90 * 1024;
+/// Memory the index takes for a file at its most, which is while it is
+/// first built: two and a half times its text, and this much whatever its
+/// size (its record, its names, its chunks' places). From one measurement
+/// in December 2026, with the index saved to disk and built in batches:
+/// 11,554 files of 158 MB peaked at 494 MB, which these numbers put a third
+/// higher. Once built, the same index holds about 230 MB.
+const MEMORY_PER_FILE: u64 = 24 * 1024;
 fn file_cost(text_bytes: u64) -> u64 {
     text_bytes
-        .saturating_mul(MEMORY_PER_SOURCE_BYTE)
+        .saturating_mul(5)
+        .saturating_div(2)
         .saturating_add(MEMORY_PER_FILE)
+}
+/// The largest a folder's saved index may be. A later process does not read
+/// a larger one.
+pub(crate) const SAVED_INDEX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Files are left out before the saved index would pass nine tenths of that.
+const DISK_BUDGET: u64 = SAVED_INDEX_BYTES / 10 * 9;
+/// Disk the saved index takes for a file: its text packed, its word lists
+/// and its facts come to about its size again. From the same measurement
+/// (199 MB), put a tenth higher.
+fn disk_cost(text_bytes: u64) -> u64 {
+    text_bytes
+        .saturating_mul(5)
+        .saturating_div(4)
+        .saturating_add(2 * 1024)
 }
 const BUDGET_VARIABLE: &str = "OKO_MEMORY_BUDGET_MB";
 /// Roots one server holds at once; they share one budget.
@@ -1571,15 +2227,18 @@ pub(crate) struct Selection {
     pub paths: Vec<String>,
     /// Never source by name; see `not_source`.
     pub not_source: usize,
-    /// Past the memory budget.
+    /// Past the memory budget, or past what the saved index may hold.
     pub over_budget: usize,
     /// The budget those were past, in bytes of memory.
     pub budget: Option<u64>,
+    /// It was the size of the saved index that left them out.
+    pub over_disk: bool,
 }
 
 pub(crate) fn workspace_selection(root: &Path) -> Result<Selection> {
-    let mut selection = select(root, workspace_paths(root)?, root_budget());
-    selection.budget = memory_budget().filter(|_| selection.over_budget > 0);
+    let mut selection = select(root, workspace_paths(root)?, root_budget(), DISK_BUDGET);
+    selection.budget =
+        memory_budget().filter(|_| selection.over_budget > 0 && !selection.over_disk);
     Ok(selection)
 }
 
@@ -1620,21 +2279,63 @@ fn budget_order(path: &str) -> (u8, usize) {
     (kind, path.bytes().filter(|byte| *byte == b'/').count())
 }
 
-fn select(root: &Path, files: Vec<String>, budget: Option<u64>) -> Selection {
+/// How many files' sizes `select` reads ahead of the file it is deciding on.
+const SIZE_BATCH: usize = 4096;
+
+/// The bytes of text each of `paths[index]` would add, for the indexes in
+/// `batch` and in that order: its size, or nothing for a file that cannot be
+/// read or is over its own cap (listed as over size and never read).
+fn text_sizes(root: &Path, paths: &[String], batch: &[usize]) -> Vec<u64> {
+    let size = |index: &usize| {
+        let path = &paths[*index];
+        fs::metadata(root.join(path))
+            .map(|metadata| metadata.len())
+            .ok()
+            .filter(|bytes| *bytes <= file_byte_limit(path) as u64)
+            .unwrap_or(0)
+    };
+    let workers = if batch.len() < 256 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |count| count.get().min(8))
+    };
+    if workers == 1 {
+        return batch.iter().map(size).collect();
+    }
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = batch
+            .chunks(batch.len().div_ceil(workers))
+            .map(|part| {
+                let read = move || part.iter().map(size).collect::<Vec<u64>>();
+                // A thread that cannot start costs speed, not the answer.
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, read)
+                    .map_err(|_| part)
+            })
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| match part {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(part) => part.iter().map(size).collect(),
+            })
+            .collect()
+    })
+}
+
+fn select(root: &Path, files: Vec<String>, budget: Option<u64>, disk: u64) -> Selection {
     let listed = files.len();
     let mut paths: Vec<String> = files.into_iter().filter(|path| !not_source(path)).collect();
     let not_source = listed - paths.len();
-    let Some(budget) = budget else {
-        return Selection {
-            paths,
-            not_source,
-            ..Selection::default()
-        };
-    };
     // No file is read past the parser's cap, so this many always fit and the
     // common small project costs no metadata reads here.
     let largest = crate::navigation::PARSED_FILE_BYTES.max(MAX_FILE_BYTES) as u64;
-    if (paths.len() as u64).saturating_mul(file_cost(largest)) <= budget {
+    let count = paths.len() as u64;
+    if budget.is_none_or(|budget| count.saturating_mul(file_cost(largest)) <= budget)
+        && count.saturating_mul(disk_cost(largest)) <= disk
+    {
         return Selection {
             paths,
             not_source,
@@ -1644,24 +2345,29 @@ fn select(root: &Path, files: Vec<String>, budget: Option<u64>) -> Selection {
     let mut order: Vec<usize> = (0..paths.len()).collect();
     order.sort_by_cached_key(|index| budget_order(&paths[*index]));
     let mut keep = vec![false; paths.len()];
-    let mut spent = 0u64;
+    let (mut memory, mut saved) = (0u64, 0u64);
     let mut kept = 0usize;
-    for index in order {
-        let path = &paths[index];
-        // A file over its own cap is listed as over size and never read.
-        let text = fs::metadata(root.join(path))
-            .map(|metadata| metadata.len())
-            .ok()
-            .filter(|bytes| *bytes <= file_byte_limit(path) as u64)
-            .unwrap_or(0);
-        spent = spent.saturating_add(file_cost(text));
-        // The first file that does not fit ends the list: files after it are
-        // not opened, which is what keeps a tree of millions cheap.
-        if spent > budget {
-            break;
+    let mut over_disk = false;
+    // Sizes are read a batch ahead, several at a time; the files are still
+    // taken one by one in order, so the choice is the same as reading each
+    // size in turn.
+    'files: for batch in order.chunks(SIZE_BATCH) {
+        let sizes = text_sizes(root, &paths, batch);
+        for (&index, text) in batch.iter().zip(sizes) {
+            memory = memory.saturating_add(file_cost(text));
+            saved = saved.saturating_add(disk_cost(text));
+            // The first file that does not fit ends the list: files after it
+            // are not opened, which is what keeps a tree of millions cheap.
+            if budget.is_some_and(|budget| memory > budget) {
+                break 'files;
+            }
+            if saved > disk {
+                over_disk = true;
+                break 'files;
+            }
+            keep[index] = true;
+            kept += 1;
         }
-        keep[index] = true;
-        kept += 1;
     }
     let over_budget = paths.len() - kept;
     if over_budget > 0 {
@@ -1673,12 +2379,13 @@ fn select(root: &Path, files: Vec<String>, budget: Option<u64>) -> Selection {
         not_source,
         over_budget,
         budget: None,
+        over_disk,
     }
 }
 
 /// Metadata reuse is enabled only for Unix stamps with subsecond change time.
 /// Other platforms and coarse timestamps continue reading contents.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SourceStamp {
     device: u64,
     inode: u64,
@@ -1841,6 +2548,7 @@ fn read_workspace_file(
             digest,
             text_digest,
             stamp,
+            retained: false,
         })
     }))
 }
@@ -1917,6 +2625,20 @@ fn read_workspace_paths_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `register_file_ranges` for records with this process's word numbers.
+    fn recorded_ranges_of<'a>(
+        chunks: &[Chunk],
+        files: impl IntoIterator<Item = &'a PreparedFile>,
+    ) -> Option<RegisteredRanges> {
+        register_file_ranges(
+            chunks,
+            files
+                .into_iter()
+                .map(|file| (file.path(), file.chunk_count(), file.names())),
+            WordNumbers::Process,
+        )
+    }
     #[test]
     fn import_lines_by_language() {
         let marked = |path: &str, text: &str| -> Vec<usize> {
@@ -2080,27 +2802,36 @@ mod tests {
         }
         let cost = file_cost(body.len() as u64);
         // No budget: only the name rule applies, and the order is discovery's.
-        let all = select(&root, files.clone(), None);
+        let all = select(&root, files.clone(), None, u64::MAX);
         assert_eq!(all.paths.len(), 5);
         assert_eq!((all.not_source, all.over_budget), (1, 0));
         // Room for three: the code, nearest the root first, before prose and data.
-        let three = select(&root, files.clone(), Some(cost * 3));
+        let three = select(&root, files.clone(), Some(cost * 3), u64::MAX);
         assert_eq!(three.paths, ["a/b/c/deep.rs", "a/near.rs", "top.rs"]);
         assert_eq!((three.not_source, three.over_budget), (1, 2));
-        let two = select(&root, files.clone(), Some(cost * 2));
+        let two = select(&root, files.clone(), Some(cost * 2), u64::MAX);
         assert_eq!(two.paths, ["a/near.rs", "top.rs"]);
         // Prose before data, and the same choice every time.
-        let four = select(&root, files.clone(), Some(cost * 4));
+        let four = select(&root, files.clone(), Some(cost * 4), u64::MAX);
         assert_eq!(
             four.paths,
             ["a/b/c/deep.rs", "a/near.rs", "notes.md", "top.rs"]
         );
         assert_eq!(
-            select(&root, files.clone(), Some(cost * 4)).paths,
+            select(&root, files.clone(), Some(cost * 4), u64::MAX).paths,
             four.paths
         );
         // A budget that holds everything changes nothing.
-        let roomy = select(&root, files, Some(u64::MAX));
+        // The saved index has a size of its own to stay under: the same
+        // order, and it is said which limit left files out.
+        let on_disk = disk_cost(body.len() as u64);
+        let small_index = select(&root, files.clone(), None, on_disk * 2);
+        assert_eq!(small_index.paths, two.paths);
+        assert_eq!((small_index.over_budget, small_index.over_disk), (3, true));
+        assert!(!two.over_disk);
+        let either = select(&root, files.clone(), Some(cost * 4), on_disk * 2);
+        assert_eq!((either.paths.len(), either.over_disk), (2, true));
+        let roomy = select(&root, files, Some(u64::MAX), u64::MAX);
         assert_eq!((roomy.paths.len(), roomy.over_budget), (5, 0));
     }
 
@@ -2124,9 +2855,9 @@ mod tests {
             fs::write(root.join(file), &body).unwrap();
         }
         let cost = file_cost(body.len() as u64);
-        assert_eq!(select(&root, files.clone(), None).paths, files);
+        assert_eq!(select(&root, files.clone(), None, u64::MAX).paths, files);
         // The project's own code, prose and data all come before a library.
-        let own = select(&root, files.clone(), Some(cost * 4));
+        let own = select(&root, files.clone(), Some(cost * 4), u64::MAX);
         assert_eq!(
             own.paths,
             [
@@ -2136,7 +2867,7 @@ mod tests {
                 "src/venv.rs"
             ]
         );
-        let five = select(&root, files, Some(cost * 5));
+        let five = select(&root, files, Some(cost * 5), u64::MAX);
         assert!(
             five.paths
                 .contains(&"node_modules/pkg/index.js".to_string())
@@ -2243,7 +2974,7 @@ mod tests {
         // Prepare before a declaration exists. Caching only names known to the
         // old corpus would miss this reference when the implementation appears.
         let retained = prepare_file(&callers);
-        assert!(retained.identifiers.contains("parse_ledger"));
+        assert!(retained.identifiers.contains(&word_id("parse_ledger")));
         let implementation = chunk_text("engine.rs", "pub fn parse_ledger() {}\n");
         let new_file = prepare_file(&implementation);
         let mut combined = implementation.clone();
@@ -2254,15 +2985,235 @@ mod tests {
             rank_lexically(&combined, "parse ledger")
         );
         assert_eq!(
-            refreshed.chunks[0].symbols[0].reference_weight,
+            refreshed.tables().chunks[0].symbols[0].reference_weight,
             1.0 + 2.0_f64.ln()
         );
         let removed = PreparedCorpus::from_files(&implementation, [&new_file]).unwrap();
-        assert_eq!(removed.chunks[0].symbols[0].reference_weight, 1.0);
+        assert_eq!(removed.tables().chunks[0].symbols[0].reference_weight, 1.0);
         assert_eq!(
             removed.rank("parse ledger", |_| true),
             rank_lexically(&implementation, "parse ledger")
         );
+    }
+
+    #[test]
+    fn file_chunks_match_a_walk_for_recorded_and_plain_arrays() {
+        let mut paths = ["a.rs", "a/b.rs", "b.rs", "\u{e000}.rs", "\u{10000}.rs", "z"];
+        paths.sort_by(|a, b| compare_text(a, b));
+        let chunks: Vec<Chunk> = paths
+            .iter()
+            .enumerate()
+            .flat_map(|(file, path)| {
+                (0..=file % 3).map(move |part| Chunk {
+                    path: (*path).to_owned(),
+                    start_line: part * 40 + 1,
+                    end_line: part * 40 + 40,
+                    text: format!("{path} part {part}").into(),
+                    lexical_score: 0.0,
+                })
+            })
+            .collect();
+        let agree = |corpus: &[Chunk]| {
+            for path in paths.iter().copied().chain(["missing.rs", "", "a"]) {
+                let walked: Vec<&Chunk> = corpus.iter().filter(|c| c.path == path).collect();
+                assert_eq!(
+                    file_chunks(corpus, path).collect::<Vec<_>>(),
+                    walked,
+                    "{path}"
+                );
+            }
+        };
+        agree(&chunks);
+        // Tokens, as a walk over the text finds them.
+        let holders = |corpus: &[Chunk], token: &str| -> Vec<String> {
+            let mut paths: Vec<String> = corpus
+                .iter()
+                .filter(|chunk| {
+                    chunk
+                        .text
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| word == token)
+                })
+                .map(|chunk| chunk.path.clone())
+                .collect();
+            paths.dedup();
+            paths
+        };
+        assert!(chunks_with_token(&chunks, "part").is_none(), "not recorded");
+        let prepared: Vec<PreparedFile> = chunks
+            .chunk_by(|a, b| a.path == b.path)
+            .map(prepare_file)
+            .collect();
+        let recorded = recorded_ranges_of(&chunks, &prepared).expect("sorted by path");
+        agree(&chunks);
+        for token in ["part", "2", "rs", "b", "z", "a", "missing", "par"] {
+            let found: Vec<String> = chunks_with_token(&chunks, token)
+                .expect("recorded")
+                .iter()
+                .map(|run| {
+                    assert!(run.iter().all(|chunk| chunk.path == run[0].path));
+                    run[0].path.clone()
+                })
+                .collect();
+            assert_eq!(found, holders(&chunks, token), "{token}");
+        }
+        let any = |tokens: &[&str]| -> Option<Vec<String>> {
+            Some(
+                chunks_with_any_token(&chunks, tokens.iter().copied())?
+                    .iter()
+                    .map(|run| run[0].path.clone())
+                    .collect(),
+            )
+        };
+        let mut both = holders(&chunks, "2");
+        both.extend(holders(&chunks, "b"));
+        both.sort_by(|a, b| compare_text(a, b));
+        both.dedup();
+        assert_eq!(any(&["b", "2", "b", "missing"]), Some(both));
+        assert_eq!(any(&[]), Some(Vec::new()));
+        assert_eq!(any(&["part", "a.rs"]), None);
+        // Not a plain identifier: the caller has to read the text.
+        for token in ["", "a.rs", "part 1", "\u{e000}"] {
+            assert!(chunks_with_token(&chunks, token).is_none(), "{token:?}");
+        }
+        // A part of the array is another slice: walked, never looked up.
+        agree(&chunks[1..]);
+        drop(recorded);
+        agree(&chunks);
+        let mut reversed = chunks.clone();
+        reversed.reverse();
+        assert!(recorded_ranges_of(&reversed, &prepared).is_none());
+        agree(&reversed);
+        assert!(recorded_ranges_of(&[], &prepared).is_none());
+        // Records that are not these files: ranges only, no token lookups.
+        let unaligned = recorded_ranges_of(&chunks, &prepared[1..]).expect("sorted");
+        agree(&chunks);
+        assert!(chunks_with_token(&chunks, "part").is_none());
+        drop(unaligned);
+    }
+
+    #[test]
+    fn text_order_is_that_of_utf16_code_units() {
+        let texts = [
+            "",
+            "a",
+            "ab",
+            "b",
+            "a/b.rs",
+            "a-b.rs",
+            "A",
+            "\u{7f}",
+            "\u{80}",
+            "é",
+            "éa",
+            "\u{7ff}",
+            "\u{800}",
+            "\u{d7ff}",
+            "\u{e000}",
+            "\u{e001}",
+            "\u{ffff}",
+            "\u{10000}",
+            "\u{10001}",
+            "\u{10ffff}",
+            "a\u{e000}",
+            "a\u{10000}",
+            "a\u{10000}b",
+            "a\u{ffff}b",
+            "\u{1f600}\u{e000}",
+            "\u{1f600}\u{1f601}",
+            "\u{ff5e}x",
+        ];
+        for a in texts {
+            for b in texts {
+                assert_eq!(
+                    compare_text(a, b),
+                    a.encode_utf16().cmp(b.encode_utf16()),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        // Not byte order: a character past U+FFFF sorts before U+E000.
+        assert_eq!(compare_text("\u{10000}", "\u{e000}"), Ordering::Less);
+        assert!("\u{10000}" > "\u{e000}");
+    }
+
+    #[test]
+    fn files_that_may_define_a_name_are_known_without_text() {
+        let source = [
+            ("a.rs", "fn alpha() {}\nfn beta() { alpha(); }\n"),
+            (
+                "b.c",
+                "static int gamma(int x) {\n    return alpha(x);\n}\nint delta(void);\n",
+            ),
+            ("c.ts", "export const delta = (x) => x;\nalpha();\n"),
+            ("d.md", "fn alpha() {}\n"),
+            ("e.go", "func (s *S) Alpha() {}\nfunc beta() {}\n"),
+            ("f.py", "def alpha():\n    return gamma()\n"),
+            // A candidate that a reading of the file does not bear out.
+            (
+                "g.c",
+                "static int kernel(void)\n{\n\tif (alpha()) {\n\t\treturn 1;\n\t}\n}\n",
+            ),
+        ];
+        let chunks: Vec<Chunk> = source
+            .iter()
+            .flat_map(|(path, text)| chunk_text(path, text))
+            .collect();
+        assert!(
+            chunks_defining_any(&chunks, ["alpha"]).is_none(),
+            "not recorded"
+        );
+        let prepared: Vec<PreparedFile> = chunks
+            .chunk_by(|a, b| a.path == b.path)
+            .map(prepare_file)
+            .collect();
+        let _recorded = recorded_ranges_of(&chunks, &prepared).expect("sorted by path");
+        // As reading every file finds them: the files with a candidate, and
+        // whether a declaration there has one of the names.
+        let walked = |names: &[&str]| -> Vec<(String, bool)> {
+            chunks
+                .chunk_by(|a, b| a.path == b.path)
+                .filter(|file| {
+                    file.iter().any(|chunk| {
+                        crate::context::candidate_names(&chunk.path, &chunk.text)
+                            .any(|name| names.contains(&name))
+                    })
+                })
+                .map(|file| {
+                    let declares = crate::context::declaration_names(&file[0].path, file)
+                        .iter()
+                        .any(|name| names.contains(&name.as_str()));
+                    (file[0].path.clone(), declares)
+                })
+                .collect()
+        };
+        let looked_up = |names: &[&str]| -> Vec<(String, bool)> {
+            chunks_defining_any(&chunks, names.iter().copied())
+                .expect("recorded")
+                .iter()
+                .map(|(run, declares)| (run[0].path.clone(), *declares))
+                .collect()
+        };
+        for names in [
+            &["alpha"][..],
+            &["beta"],
+            &["gamma"],
+            &["delta"],
+            &["Alpha", "delta", "missing"],
+            &["alpha", "beta", "gamma", "delta", "Alpha", "x", "s", "S"],
+            &["kernel", "alpha"],
+            &["missing"],
+            &["a.rs", ""],
+            &[],
+        ] {
+            assert_eq!(looked_up(names), walked(names), "{names:?}");
+        }
+        // Mentions are not definitions, and a file of no known language
+        // defines nothing.
+        let found = |path: &str| (path.to_owned(), true);
+        assert_eq!(looked_up(&["alpha"]), [found("a.rs"), found("f.py")]);
+        assert_eq!(looked_up(&["delta"]), [found("c.ts")]);
+        assert_eq!(looked_up(&["kernel"]), [("g.c".to_owned(), false)]);
     }
 
     #[test]
@@ -2278,12 +3229,10 @@ mod tests {
         Arc::make_mut(&mut corrupt.chunks[0].content).length = usize::MAX;
         assert!(!corrupt.matches(&chunks));
         let mut corrupt = prepared.clone();
-        Arc::make_mut(&mut corrupt.chunks[0].content)
-            .counts
-            .insert("parse".into(), usize::MAX);
+        Arc::make_mut(&mut corrupt.chunks[0].content).entries[0].1 = u32::MAX;
         assert!(!corrupt.matches(&chunks));
         let mut corrupt = prepared.clone();
-        corrupt.chunks[0].symbols[0].name = "not_in_source".into();
+        corrupt.chunks[0].symbols[0].name = word_id("not_in_source");
         assert!(!corrupt.matches(&chunks));
         assert!(PreparedCorpus::from_files(&chunks, []).is_err());
         assert!(PreparedCorpus::from_files(&chunks, [&prepared, &prepared]).is_err());

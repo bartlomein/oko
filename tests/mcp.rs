@@ -210,6 +210,53 @@ fn stdio_search_reuses_memory_and_disk_preparation_across_server_restarts() {
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 #[test]
+fn a_search_that_meets_damaged_saved_text_answers_again_from_the_files() {
+    let root = fixture();
+    let cache = tempfile::tempdir().unwrap();
+    let ask = |client: &mut Client| {
+        let response = client.request(
+            "tools/call",
+            json!({"name":"search","arguments":{"question":"authentication token"}}),
+        );
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let answer = response["result"]["content"][0]["text"].as_str().unwrap();
+        // Without the line about the index, which a session's first answer has.
+        answer[answer.find("auth.rs").expect("the excerpt")..].to_owned()
+    };
+    let mut client = Client::start_with_cache(root.path(), true, None, cache.path());
+    client.initialize();
+    client.wait_for_prewarm();
+    let good = ask(&mut client);
+    assert!(good.contains("validate_token"), "{good}");
+    drop(client);
+    let saved = fs::read_dir(cache.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "db"))
+        .expect("a saved index");
+    rusqlite::Connection::open(&saved)
+        .unwrap()
+        .execute("UPDATE texts SET text = x'00'", [])
+        .unwrap();
+    // A restarted server reads no file, so it starts on the damaged text.
+    // The search that reads it answers again, from the files.
+    let mut client = Client::start_with_cache(root.path(), true, None, cache.path());
+    client.initialize();
+    assert_eq!(client.wait_for_prewarm()["cache"]["status"], "disk");
+    assert_eq!(ask(&mut client), good);
+    assert_eq!(ask(&mut client), good);
+    drop(client);
+    // The saved index was repaired: the next server has nothing to rebuild.
+    let mut client = Client::start_with_cache(root.path(), true, None, cache.path());
+    client.initialize();
+    let prewarm = client.wait_for_prewarm();
+    assert_eq!(prewarm["cache"]["status"], "disk");
+    assert_eq!(prewarm["cache"]["rebuiltFiles"], 0);
+    assert_eq!(ask(&mut client), good);
+}
+
+#[test]
 fn without_startup_preparation_the_first_search_does_the_work_itself() {
     let root = fixture();
     let cache = tempfile::tempdir().unwrap();

@@ -422,6 +422,18 @@ excerpts and the question; keep it private. It is not read from `.env`, failed
 searches record nothing, and a write failure is reported on stderr without
 failing the search. The benchmark launchers set it per trial.
 
+### A large change while the server runs
+
+A change to 3,000 files or more, such as a switch to a distant branch, takes
+seconds to index. A running server does not make searches wait for it: it
+indexes the change on a thread of its own and answers from the index it has
+until that is done. Such an answer opens with a line that says so, for example
+`Index: ..., from before a change to 4,210 files that is being indexed now: this
+answer may show old code`, and `timings.cache.status` is `stale` with the count
+in `rebuildingFiles`. The first search after the indexing finishes has the
+change. A smaller change is indexed by the search that finds it, as before, and
+so is the very first build of a folder. One-shot commands always wait.
+
 ### Startup preparation
 
 The server starts preparing the configured root in a background thread as soon
@@ -453,10 +465,11 @@ reasoning, answer generation, and client transport overhead. No request bodies
 or credentials are logged.
 `timings.cache` reports cache status, reused/rebuilt file counts, and the time
 spent scanning, loading, validating/rebuilding file data, building corpus statistics,
-and saving. A disk hit reconstructs source from cached boundaries and validates
-saved features; zero rebuilt files means no file tokenization, stemming, or
-syntax parsing was repeated. `aggregateReused` indicates whether corpus statistics were reused;
-additions, edits, removals, and scope changes rebuild the affected statistics.
+and saving. A disk hit reads no file text and no word lists: a search reads those from
+the disk cache as it needs them. Zero rebuilt files means no file tokenization, stemming, or
+syntax parsing was repeated. `aggregateReused` indicates that the snapshot was used as saved,
+with no file rebuilt.
+Additions, edits, removals, and scope changes count them again.
 `navigationMs` measures rebuilding the syntax lookup indexes from cached facts.
 `scanLoadOverlapped` reports concurrent disk loading and scanning. Individual
 phase durations can overlap and must not be added to estimate total time.

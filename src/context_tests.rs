@@ -17,7 +17,7 @@ fn promoting_ranked_chunk_preserves_callback_focus_window() {
         path: "tools/converter.js".into(),
         start_line: a,
         end_line: b,
-        text: lines[a - 1..b].join("\n"),
+        text: lines[a - 1..b].join("\n").into(),
         lexical_score: 0.0,
     };
     let unrelated = Chunk {
@@ -238,7 +238,7 @@ fn an_accepted_match_overlapping_a_shown_excerpt_widens_it() {
     let section = |start: usize, end: usize| Chunk {
         start_line: start,
         end_line: end,
-        text: lines[start - 1..end].join("\n"),
+        text: lines[start - 1..end].join("\n").into(),
         ..corpus[0].clone()
     };
     let winners = vec![(section(17, 26), 0.8), (section(1, 16), 0.77)];
@@ -600,7 +600,8 @@ fn long_definitions_are_abridged_and_long_classes_are_outlined() {
                 .split('\n')
                 .skip(1)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         },
         0.0,
@@ -654,7 +655,7 @@ fn section(corpus: &[Chunk], source: &str) -> Chunk {
     Chunk {
         start_line: 1,
         end_line: source.lines().count(),
-        text: source.trim_end().to_owned(),
+        text: source.trim_end().to_owned().into(),
         ..corpus[0].clone()
     }
 }
@@ -783,7 +784,7 @@ fn growing_leaves_other_matches_their_lines_and_takes_in_a_related_definition_wh
     let lower = Chunk {
         start_line: 3,
         end_line: 7,
-        text: lines[2..].join("\n"),
+        text: lines[2..].join("\n").into(),
         ..corpus[0].clone()
     };
     let packet = build_packet(&corpus, &[(lower, 0.9)], "refresh token");
@@ -1586,7 +1587,7 @@ fn primary_fallback_preserves_ranked_evidence_without_claiming_a_complete_symbol
             path: path.into(),
             start_line: 101,
             end_line: 100 + source.lines().count(),
-            text: source.clone(),
+            text: source.clone().into(),
             lexical_score: 1.0,
         };
         let packet = build_packet(
@@ -1614,7 +1615,7 @@ fn unbounded_caller_supplied_winner_keeps_the_focused_fallback() {
         path: "worker.rs".into(),
         start_line: 1,
         end_line: source.lines().count(),
-        text: source,
+        text: source.into(),
         lexical_score: 1.0,
     };
     let packet = build_packet(

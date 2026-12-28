@@ -51,7 +51,7 @@ impl Pin {
                 path: path.to_owned(),
                 start_line: definition.start_line,
                 end_line: definition.end_line,
-                text,
+                text: text.into(),
                 lexical_score: 0.0,
             },
         }
@@ -686,7 +686,7 @@ struct RustFile<'a> {
 
 fn rust_file<'a>(corpus: &'a [Chunk], path: &str) -> Option<RustFile<'a>> {
     let mut lines = BTreeMap::new();
-    for chunk in corpus.iter().filter(|c| c.path == path) {
+    for chunk in search::file_chunks(corpus, path) {
         for (line, text) in search::chunk_lines(chunk)? {
             if lines
                 .insert(line, text)
@@ -1111,7 +1111,7 @@ fn path_hint(path: &str, name: &str, question: &str) -> bool {
 
 fn file_lines<'a>(corpus: &'a [Chunk], path: &str) -> BTreeMap<usize, &'a str> {
     let mut lines = BTreeMap::new();
-    for chunk in corpus.iter().filter(|chunk| chunk.path == path) {
+    for chunk in search::file_chunks(corpus, path) {
         for (number, text) in search::chunk_lines(chunk).into_iter().flatten() {
             lines.entry(number).or_insert(text);
         }

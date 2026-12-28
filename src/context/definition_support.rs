@@ -19,7 +19,7 @@ fn as_chunk(excerpt: &SourceExcerpt) -> Chunk {
         path: excerpt.path.clone(),
         start_line: excerpt.start_line,
         end_line: excerpt.end_line,
-        text: excerpt.text.clone(),
+        text: excerpt.text.clone().into(),
         lexical_score: 0.0,
     }
 }
@@ -202,7 +202,8 @@ impl ContextPacket {
                     text: (d.start_line..=d.end_line)
                         .map(|n| lines[&n])
                         .collect::<Vec<_>>()
-                        .join("\n"),
+                        .join("\n")
+                        .into(),
                     lexical_score: 0.0,
                 })
                 .collect();
@@ -325,7 +326,8 @@ mod tests {
                 .skip(start - 1)
                 .take(end - start + 1)
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join("\n")
+                .into(),
             lexical_score: 0.0,
         }
     }
@@ -389,7 +391,7 @@ mod tests {
                     path: path.into(),
                     start_line: start,
                     end_line: end,
-                    text: c.text.clone(),
+                    text: c.text.to_string(),
                     symbol: None,
                     truncated: false,
                     whole_file: false,

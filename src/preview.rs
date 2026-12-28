@@ -162,9 +162,11 @@ fn contextual_previews(
         .map(|chunk| chunk.path.as_str())
         .collect();
     let mut by_path: HashMap<&str, Vec<&Chunk>> = HashMap::new();
-    for chunk in corpus {
-        if paths.contains(chunk.path.as_str()) && validate_chunk(chunk).is_ok() {
-            by_path.entry(&chunk.path).or_default().push(chunk);
+    for path in &paths {
+        for chunk in crate::search::file_chunks(corpus, path) {
+            if validate_chunk(chunk).is_ok() {
+                by_path.entry(&chunk.path).or_default().push(chunk);
+            }
         }
     }
     let enriched: Vec<_> = chunks
@@ -211,7 +213,7 @@ fn contextual_previews(
             let prefix = declaration_context(&adjacent, adjacent.len());
             if let Some(&first) = prefix.first() {
                 result.start_line -= adjacent.len() - first;
-                result.text = format!("{}\n{}", adjacent[first..].join("\n"), chunk.text);
+                result.text = format!("{}\n{}", adjacent[first..].join("\n"), chunk.text).into();
             }
             result
         })

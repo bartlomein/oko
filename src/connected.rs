@@ -12,7 +12,7 @@
 
 use crate::search::{Chunk, is_test_path};
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// One reranker request holds thirty candidates.
@@ -36,6 +36,14 @@ fn definition() -> &'static Regex {
     })
 }
 
+/// The names `text` declares that are long enough to link files.
+pub(crate) fn declared_names(text: &str) -> impl Iterator<Item = &str> {
+    definition()
+        .captures_iter(text)
+        .map(|found| found.get(1).or(found.get(2)).unwrap().as_str())
+        .filter(|name| name.len() >= MIN_NAME)
+}
+
 fn identifiers(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|word| word.len() >= MIN_NAME && !word.as_bytes()[0].is_ascii_digit())
@@ -53,6 +61,13 @@ fn stem(path: &str) -> String {
     base.trim_matches(|c| c == '_' || c == '-').to_owned()
 }
 
+/// A path and its file name, lowered, as a question is searched for them.
+fn lowered(path: &str) -> (String, String) {
+    let path = path.to_ascii_lowercase();
+    let file = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    (path, file)
+}
+
 /// Which files define and mention which distinctive names. Built once per
 /// workspace snapshot: it depends on the source alone, not on the question.
 pub struct Links {
@@ -68,6 +83,12 @@ pub struct Links {
 
 impl Links {
     pub fn new(corpus: &[Chunk]) -> Self {
+        // A snapshot's records already hold each file's names.
+        if let Some((files, words)) = crate::search::recorded_names(corpus)
+            && let Some(links) = Self::from_records(files, &words)
+        {
+            return links;
+        }
         let mut by_path: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (index, chunk) in corpus.iter().enumerate() {
             by_path.entry(chunk.path.as_str()).or_default().push(index);
@@ -75,11 +96,8 @@ impl Links {
         let mut definers: HashMap<&str, HashSet<usize>> = HashMap::new();
         for (file, indices) in by_path.values().enumerate() {
             for &index in indices {
-                for found in definition().captures_iter(&corpus[index].text) {
-                    let name = found.get(1).or(found.get(2)).unwrap().as_str();
-                    if name.len() >= MIN_NAME {
-                        definers.entry(name).or_default().insert(file);
-                    }
+                for name in declared_names(&corpus[index].text) {
+                    definers.entry(name).or_default().insert(file);
                 }
             }
         }
@@ -114,14 +132,7 @@ impl Links {
             })
             .collect();
         Self {
-            lowered: by_path
-                .keys()
-                .map(|path| {
-                    let path = path.to_ascii_lowercase();
-                    let file = path.rsplit('/').next().unwrap_or(&path).to_owned();
-                    (path, file)
-                })
-                .collect(),
+            lowered: by_path.keys().map(|path| lowered(path)).collect(),
             paths: by_path.keys().map(|path| (*path).to_owned()).collect(),
             chunks: by_path.into_values().collect(),
             names: linking.into_iter().map(str::to_owned).collect(),
@@ -129,6 +140,71 @@ impl Links {
             mentions,
             mentioned_in,
         }
+    }
+
+    /// The same links as `new` reads out of the text, from what a snapshot's
+    /// records hold of each file: the names it declares and every identifier
+    /// it mentions.
+    /// `None` when the words behind the records' numbers cannot be read.
+    fn from_records(
+        mut files: Vec<crate::search::FileNames<'_>>,
+        numbers: &crate::search::WordNumbers,
+    ) -> Option<Self> {
+        // In byte order of the path, as `new` keeps its files.
+        files.sort_unstable_by(|a, b| a.path.cmp(b.path));
+        let mut definers: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (file, names) in files.iter().enumerate() {
+            for &name in names.declared.iter() {
+                definers.entry(name).or_default().push(file);
+            }
+        }
+        definers.retain(|_, files| files.len() <= MAX_DEFINERS);
+        let words: Vec<u32> = definers.keys().copied().collect();
+        let mut linking: Vec<(std::sync::Arc<str>, u32)> =
+            numbers.names_of(&words)?.into_iter().zip(words).collect();
+        linking.sort_unstable();
+        // Word number -> the name's place among the linking names.
+        let ids: HashMap<u32, u32> = linking
+            .iter()
+            .zip(0..)
+            .map(|((_, word), id)| (*word, id))
+            .collect();
+        let mut defines = vec![HashSet::new(); files.len()];
+        for (word, definers) in &definers {
+            for &file in definers {
+                defines[file].insert(ids[word]);
+            }
+        }
+        let mut mentioned_in = vec![0; linking.len()];
+        let mentions: Vec<HashSet<u32>> = files
+            .iter()
+            .map(|file| {
+                let names: HashSet<u32> = file
+                    .identifiers
+                    .iter()
+                    .filter_map(|word| ids.get(word).copied())
+                    .collect();
+                for &name in &names {
+                    mentioned_in[name as usize] += 1;
+                }
+                names
+            })
+            .collect();
+        Some(Self {
+            lowered: files.iter().map(|file| lowered(file.path)).collect(),
+            paths: files.iter().map(|file| file.path.to_owned()).collect(),
+            chunks: files
+                .iter()
+                .map(|file| file.chunks.clone().collect())
+                .collect(),
+            names: linking
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect(),
+            defines,
+            mentions,
+            mentioned_in,
+        })
     }
 
     /// Up to `CONNECTED_SLOTS` chunks from files absent from `shortlist`, best first.
@@ -195,10 +271,16 @@ impl Links {
                 }
                 let uses = self.mentions[file].intersection(&self.defines[seed]);
                 let provides = self.defines[file].intersection(&self.mentions[seed]);
-                for &name in uses.chain(provides) {
-                    if shared.insert(name) {
-                        score += seed_weight * weight(name);
-                    }
+                // Add in name order. Hash order differs between runs and would
+                // move the last bit of the sum, and with it a tie.
+                let mut added: Vec<u32> = uses
+                    .chain(provides)
+                    .copied()
+                    .filter(|&name| shared.insert(name))
+                    .collect();
+                added.sort_unstable();
+                for name in added {
+                    score += seed_weight * weight(name);
                 }
                 let (path, other) = (&self.paths[file], &self.paths[seed]);
                 let key = stem(path);
@@ -230,7 +312,8 @@ impl Links {
                     identifiers(&chunk.text)
                         .filter_map(|word| ids.get(word).copied())
                         .filter(|name| shared.contains(name))
-                        .collect::<HashSet<_>>()
+                        // Ordered, so the sum is the same on every run.
+                        .collect::<BTreeSet<_>>()
                         .into_iter()
                         .map(weight)
                         .sum()
@@ -301,9 +384,8 @@ mod tests {
                 "func String() string {\n  return \"\"\n}",
             ));
         }
-        corpus[0]
-            .text
-            .push_str("\nfunc String() string { return \"\" }");
+        corpus[0].text =
+            format!("{}\nfunc String() string {{ return \"\" }}", corpus[0].text).into();
         let shortlist = vec![corpus[0].clone()];
         let found = connected_to(&corpus, &shortlist, "ledger parsing drops the last row");
         let paths: Vec<_> = found.iter().map(|c| c.path.as_str()).collect();

@@ -43,7 +43,7 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertNotIn('CODEX_THREAD_ID', env)
                 self.assertNotIn('CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD', env)
                 if client == 'codex':
-                    self.assertIn('skip_host_skill_discovery', args)
+                    self.assertTrue(set(r.codex_skip_host_skills(args[0])) <= set(args))
                     self.assertIn('project_doc_max_bytes=0', args)
                     self.assertIn('--ignore-rules', args)
                     self.assertEqual(Path(env['CODEX_HOME']), Path(self.temp.name) / 'harness-config/codex')

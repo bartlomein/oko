@@ -114,6 +114,26 @@ def condition_enabled(condition):
     return condition_name(condition) != 'native'
 
 
+_CODEX_FLAGS = {}
+def codex_skip_host_skills(exe):
+    """The arguments that keep skills out of a Codex session, for the installed Codex.
+
+    Up to 0.144 that is `--enable skip_host_skill_discovery`. Codex 0.145 dropped the flag, and an
+    unknown flag makes `codex exec` exit at once; it also installs its bundled skills into every
+    fresh CLI home, a set that differs from the user's own. There the bundled skills are switched
+    off by configuration, and host skills are kept out by `skills.config` alone. Either way the
+    isolation probe checks the result on the installed CLI.
+    """
+    if exe not in _CODEX_FLAGS:
+        try:
+            listed = subprocess.run([exe, 'features', 'list'], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            listed = ''
+        # A Codex too old to list its features is one that has the flag.
+        _CODEX_FLAGS[exe] = not listed.strip() or any(line.split()[:1] == ['skip_host_skill_discovery'] for line in listed.splitlines())
+    return ['--enable', 'skip_host_skill_discovery'] if _CODEX_FLAGS[exe] else ['-c', 'skills.bundled.enabled=false']
+
+
 def args_for(task, client, condition, work, trial):
     condition = condition_name(condition)
     enabled = condition_enabled(condition)
@@ -142,7 +162,7 @@ def args_for(task, client, condition, work, trial):
         if auth.is_file() and not target.exists():
             target.symlink_to(auth.resolve())
         env['CODEX_HOME'] = str(isolated)
-        args = [exe, 'exec', '--ignore-user-config', '--ignore-rules', '--enable', 'skip_host_skill_discovery', '--disable', 'skill_search', '--disable', 'hooks', '--disable', 'apps', '-c', 'project_doc_max_bytes=0', '--ephemeral', '--sandbox', 'workspace-write' if task['kind'] == 'edit' else 'read-only', '--model', SETTINGS['models'][client], '-c', 'model_reasoning_effort=' + json.dumps(effort), '-c', 'approval_policy="never"', '--disable', 'memories', '--disable', 'plugins', '--disable', 'multi_agent', '-c', 'web_search="disabled"', '--json', '--cd', str(work)]
+        args = [exe, 'exec', '--ignore-user-config', '--ignore-rules', *codex_skip_host_skills(exe), '--disable', 'skill_search', '--disable', 'hooks', '--disable', 'apps', '-c', 'project_doc_max_bytes=0', '--ephemeral', '--sandbox', 'workspace-write' if task['kind'] == 'edit' else 'read-only', '--model', SETTINGS['models'][client], '-c', 'model_reasoning_effort=' + json.dumps(effort), '-c', 'approval_policy="never"', '--disable', 'memories', '--disable', 'plugins', '--disable', 'multi_agent', '-c', 'web_search="disabled"', '--json', '--cd', str(work)]
         args += ['-c', 'skills.config=' + codex_skill_overrides(work, isolated)]
         config = {'mcp_servers.oko.enabled': enabled, 'mcp_servers.oko.command': command[0], 'mcp_servers.oko.args': command[1:], 'mcp_servers.oko.cwd': str(work), 'mcp_servers.oko.startup_timeout_sec': 20, 'mcp_servers.oko.tool_timeout_sec': 120}
         if enabled:
