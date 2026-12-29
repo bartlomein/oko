@@ -210,6 +210,10 @@ guidance to the instructions your tool reads, and installs a hook that answers a
 code question as you send it.
 [What setup changes](docs/mcp.md#set-up-a-project).
 
+<p align="center">
+  <a href="https://tyrpien.com/videos/oko-lupa.mp4"><img src="docs/images/oko-lupa-demo.png" width="680" alt="Play the 16-second demo of Oko finding code with BM25 and Lupa ranking the matches for the agent"></a>
+</p>
+
 ## Documentation
 
 [Installation](docs/installation.md) · [Commands](docs/commands.md) ·
