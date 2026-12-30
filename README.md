@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/images/oko.png" alt="Oko: a pixel-art eye with a blue iris" width="200">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/oko-dark.svg">
+    <img src="docs/images/oko-light.svg" alt="Oko, a green eye with a terminal prompt inside angle brackets" width="200">
+  </picture>
 </p>
 
 <h1 align="center">Oko</h1>

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="228 246 1080 540">
+  <title>Oko</title>
+  <defs>
+    <radialGradient id="iris" cx="54%" cy="50%" r="46%">
+      <stop offset="52%" stop-color="#00c487"/>
+      <stop offset="78%" stop-color="#05d999"/>
+      <stop offset="100%" stop-color="#04e59d"/>
+    </radialGradient>
+    <path id="bracket" d="M 264 485 Q 411 370 576 294 A 40 40 0 0 1 610 366
+      Q 505 420 387 516 Q 505 612 610 666 A 40 40 0 0 1 576 738
+      Q 411 662 264 547 A 40 40 0 0 1 264 485 Z"/>
+  </defs>
+  <g fill="#111c27">
+    <use href="#bracket"/>
+    <use href="#bracket" transform="translate(1536 0) scale(-1 1)"/>
+  </g>
+  <circle cx="768" cy="519" r="168" fill="url(#iris)"/>
+  <circle cx="792" cy="519" r="96" fill="#111c27"/>
+  <path d="M 739 482 L 776 512 L 739 542 M 799 542 H 845"
+        fill="none" stroke="white" stroke-width="21" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
