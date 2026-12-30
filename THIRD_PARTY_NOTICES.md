@@ -53,6 +53,19 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+## Saved search index
+
+Oko stores the index in SQLite through `rusqlite` and `libsqlite3-sys`
+and compresses file contents with `lz4_flex`.
+
+- [rusqlite and libsqlite3-sys](https://github.com/rusqlite/rusqlite) (MIT).
+  Copyright (c) 2014 The rusqlite developers.
+- [lz4_flex](https://github.com/PSeitz/lz4_flex) (MIT).
+  Copyright (c) 2020 Pascal Seitz.
+
+The release archives and macOS bundle include the full license texts under
+`licenses/dependencies/`.
+
 ## Test fixtures
 
 Some files under `tests/fixtures/` are unmodified source files from other

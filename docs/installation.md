@@ -18,9 +18,9 @@ the release archive: Oko with its bundled ripgrep, which stays private to Oko.
 
 Each release includes `oko-vX-macos.mcpb`, which Claude Desktop installs:
 open it, install it, then add your project folders under **Configure** and save.
-Oko does not search until you add one. Add single projects rather than the folder
-that holds them all: Oko keeps what it reads in memory. With several, Claude names the project each
-search is for. When you save, Oko
+Oko does not search until you add one. Add each project separately so Oko only
+has to scan the project you're searching. With several, Claude names the project
+each search is for. When you save, Oko
 downloads [Lupa](https://huggingface.co/bartlomein/lupa-68m), its free local
 reranker (about 1 GB, once, Apple silicon only). Until it is ready, results come in
 keyword order and Claude says how far the download is. To use a hosted ranker
@@ -55,7 +55,7 @@ less install-oko.sh
 sh install-oko.sh
 ```
 
-The installer defaults to `v1.0.4`, the release it was published with. A draft or
+The installer defaults to `v1.1.0`, the release it was published with. A draft or
 private release is not anonymously downloadable.
 
 To select a version or custom absolute installation paths, set these variables
@@ -63,12 +63,12 @@ on the `sh` process (not on `curl`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bartlomein/oko/main/install.sh |
-  OKO_VERSION=v1.0.4 sh
+  OKO_VERSION=v1.1.0 sh
 ```
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OKO_VERSION` | `v1.0.4` | Published release to download; the `v` prefix is optional. |
+| `OKO_VERSION` | `v1.1.0` | Published release to download; the `v` prefix is optional. |
 | `OKO_INSTALL_DIR` | `~/.local/share/oko` | Version directories containing binaries and license notices. |
 | `OKO_BIN_DIR` | `~/.local/bin` | Directory containing the `oko` symlink. |
 
@@ -105,7 +105,7 @@ Download the matching archive and `SHA256SUMS` from
 In the download directory, substitute your chosen filename:
 
 ```sh
-archive=oko-v1.0.4-aarch64-apple-darwin.tar.gz
+archive=oko-v1.1.0-aarch64-apple-darwin.tar.gz
 grep "  ${archive}$" SHA256SUMS | shasum -a 256 -c - &&
 tar -xzf "$archive" &&
 "./${archive%.tar.gz}/oko" --version
@@ -187,6 +187,20 @@ configured project. For a source installation, update your checkout, rerun
 context before its first turn, so it skips a round of searching. Other prompts get
 nothing. `--no-prefetch` leaves it out. See [the MCP guide](mcp.md) for how it
 decides.
+
+### Upgrading to 1.1.0
+
+Run `oko upgrade` (with Homebrew, run `brew upgrade oko` first). For Claude
+Desktop, open the new `.mcpb` from [GitHub Releases](https://github.com/bartlomein/oko/releases/latest).
+
+Oko now keeps the index for each folder in a local SQLite file. The first
+search after upgrading rebuilds that folder's index once. This can take longer
+on large projects. Later searches use less memory and can reuse the index
+after a restart. You can leave your existing cache in place.
+
+The [saved index limit](configuration.md#memory) is 4 GiB per folder. If a
+folder is too large to index in full, the answer says how many files Oko
+left out.
 
 ### Upgrading to 1.0.4
 

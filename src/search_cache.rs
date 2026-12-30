@@ -1066,7 +1066,7 @@ impl WorkspaceCache {
         timings.prepare_ms = preparing.as_millis().try_into().unwrap_or(u64::MAX);
         timings.save_ms = saving.as_millis().try_into().unwrap_or(u64::MAX);
         if let Some(writing) = writing
-            && writing.finish().unwrap_or(false)
+            && writing.finish().is_ok_and(|size| size > MAX_SNAPSHOT_BYTES)
         {
             timings.fallback_reason =
                 Some("Cache save: Snapshot exceeds the cache size limit".into());
@@ -1957,8 +1957,9 @@ impl Writing {
             .collect()
     }
 
-    /// Close the saved index, and say whether it has grown too large.
-    fn finish(self) -> Result<bool> {
+    /// Close the saved index and return its size in bytes.
+    fn finish(self) -> Result<u64> {
+        let size = self.store.size_bytes();
         if self.first {
             // The whole index was written: the last step of saving it does
             // not keep the first search waiting.
@@ -1971,15 +1972,8 @@ impl Writing {
             drop(self.store);
         }
         remove_stale_versions(&self.path);
-        // Left in place when too large: chunks in memory read their text
-        // from it. The next process finds it too large to read and starts
-        // over. Until a first build is folded in, most of it is in the side
-        // file.
-        let mut side = self.path.as_os_str().to_owned();
-        side.push("-wal");
-        let size =
-            fs::metadata(&self.path)?.len() + fs::metadata(&side).map_or(0, |side| side.len());
-        Ok(size > MAX_SNAPSHOT_BYTES)
+        // Even an oversized index stays in place while chunks read from it.
+        size
     }
 }
 
@@ -3509,6 +3503,32 @@ mod tests {
         assert!(first.timings.fallback_reason.is_some());
         assert!(!directory.exists());
         assert_eq!(cache.load(root.path()).unwrap().timings.status, "memory");
+    }
+
+    #[test]
+    fn saved_size_counts_each_page_once_before_the_side_file_is_folded_in() {
+        let disk = tempfile::tempdir().unwrap();
+        let path = disk.path().join("index.db");
+        let root = Path::new("/work/project");
+        let mut writing = Writing::begin(&path, root, None, FOLD_SIDE_FILE_BYTES).unwrap();
+        writing.store.fold();
+        let before = fs::metadata(&path).unwrap().len();
+        // Keep the side file open when the writer closes. It contains both
+        // new pages and replacements for pages already in the main file.
+        let reader = store::Store::open(&path, FORMAT_VERSION, root)
+            .unwrap()
+            .unwrap();
+        writing
+            .store
+            .word_numbers(&[&"x".repeat(128 * 1024)])
+            .unwrap();
+        let side = writing.side_file();
+        let reported = writing.finish().unwrap();
+        let combined = fs::metadata(&path).unwrap().len() + fs::metadata(side).unwrap().len();
+        reader.fold();
+        let saved = fs::metadata(&path).unwrap().len();
+        assert!(before < saved && saved < combined);
+        assert_eq!(reported, saved);
     }
 
     #[test]

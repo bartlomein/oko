@@ -483,6 +483,16 @@ impl Store {
         Ok(data)
     }
 
+    /// Size after a checkpoint. SQLite counts new pages in the side file
+    /// and counts each page it replaces only once.
+    pub fn size_bytes(&self) -> Result<u64> {
+        Ok(self.connection.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Fold what has been written so far into the main file and empty the
     /// side file, during a first build, which otherwise leaves all of it
     /// there until the end. Left for later if another process is reading.
