@@ -26,6 +26,8 @@ small open model that runs on your own computer. No account, no key, and your
 code is not sent anywhere to be ranked. You can also rank with Jev, OpenAI,
 Gemini or Clef, using [your own key](docs/configuration.md#ranking-model).
 
+**[Try the demo](https://huggingface.co/spaces/bartlomein/lupa-demo)**
+
 <p align="center">
   <img alt="Bar chart. GPT-6.2 Sol in opencode, alone and with Oko and Lupa, on SWE-bench Verified, ContextBench and SWE-bench Multilingual. Bugs fixed stays about level; tokens per bug fall 26 to 35 percent; tool calls per bug fall 52 to 62 percent." src="docs/images/lupa-results.png" width="900">
   <br>
